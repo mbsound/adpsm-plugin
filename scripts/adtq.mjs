@@ -7,6 +7,10 @@
 //   npm run adtq -- discover [--addresses 10.10.1.175,10.10.1.176]
 //   npm run adtq -- status  <ip>
 //   npm run adtq -- watch   <ip>                 # print every change the unit pushes
+//   npm run adtq -- meters  <ip>                 # subscribe to the audio meters and count what the unit pushes
+//   npm run adtq -- identify <ip> on|off [ch]    # flash the unit, or one channel
+//   npm run adtq -- network <ip>                 # the control port, both Dante ports, the Dante settings
+//   npm run adtq -- network <ip> <property> <value>
 //   npm run adtq -- mute    <ip> <ch> on|off
 //   npm run adtq -- freq    <ip> <ch> <MHz>
 //   npm run adtq -- power   <ip> <ch> normal|high|low
@@ -21,6 +25,7 @@
 import { createInterface } from 'node:readline';
 import { AdtqDevice } from '../driver/adtq/device.js';
 import { ANALOG_SENSITIVITIES, INPUT_SOURCES, channelList, presetCode, presetMenu, presetName } from '../driver/adtq/properties.js';
+import { NETWORK_PROP_BY_ID, networkState } from '../driver/adtq/network.js';
 import { SLP_PORT, slpDiscover } from '../driver/acn/slp.js';
 import { isIpv4, parseAddressList } from '../driver/netutil.js';
 
@@ -45,6 +50,9 @@ const usage = () => {
   out('       input <ip> <ch> rear|dante | sens <ip> <ch> aux|line   # per channel');
   out('       encryption <ip> on|off                          # device-wide; every receiver re-syncs');
   out('       band <ip> <K54>                                 # EXPERIMENT: a band change resets the unit to DHCP and clears the preset');
+  out('       meters <ip>                                     # subscribe to the audio meters and count what the unit pushes');
+  out('       identify <ip> on|off [ch]                       # flash the unit, or one channel');
+  out('       network <ip> | network <ip> <property> <value>  # read the network settings, or write one');
   out('       adtq.mjs freq <ip> <ch> <MHz> | power <ip> <ch> normal|high|low | mode <ip> <ch> stereo|mono | name <ip> <ch> <name>');
   process.exit(2);
 };
@@ -144,6 +152,60 @@ try {
         out('\nwatching for changes (ctrl-c to stop)…');
         unit.on('change', (c) => out(`  ${new Date().toISOString()}  ch${c.channel ?? '-'} ${c.key} -> ${JSON.stringify(c.value)}`));
         await new Promise(() => {});
+      });
+      break;
+    case 'meters':
+      // the bench check for pushed meters: subscribe, then count what the unit sends for 10 s
+      await withUnit(args[1], async (unit) => {
+        let events = 0;
+        const perKey = {};
+        unit.on('meter', (m) => { events += 1; perKey[`ch${m.channel} ${m.key}`] = m.value; });
+        unit.subscribeMeters();
+        out('subscribed to the audio meters; counting what the unit pushes for 10 s…');
+        await new Promise((resolve) => setTimeout(resolve, 10_000));
+        out(`  subscriptions: ${unit.meterSubs.asked} asked, ${unit.meterSubs.rejected} rejected`);
+        out(`  meter events:  ${events} in 10 s (${(events / 10).toFixed(1)} a second)`);
+        for (const [k, v] of Object.entries(perKey).sort()) out(`    ${k} = ${JSON.stringify(v)}`);
+        out(events ? '  PUSHED: the plugin will not poll this unit for meters' : '  NOT PUSHED: the plugin will read meters every 500 ms');
+      });
+      break;
+    case 'identify': {
+      // identify <ip> on|off [ch]: flash the unit, or one channel
+      const on = { on: true, off: false }[args[2]];
+      if (on === undefined) usage();
+      const ch = args[3] === undefined ? null : channelArg(args[3]);
+      await withUnit(args[1], async (unit) => {
+        const r = ch === null ? await unit.setIdentify(on) : await unit.setChannelIdentify(ch, on);
+        report('identify', ch ?? '(unit)', r, (v) => (v ? 'FLASHING' : 'off'));
+      });
+      break;
+    }
+    case 'network':
+      // network <ip>: read the control port, both Dante ports and the Dante settings
+      // network <ip> <property> <value>: write one, with read-back (see `network <ip>` for the names)
+      await withUnit(args[1], async (unit) => {
+        if (args[2] !== undefined) {
+          if (!NETWORK_PROP_BY_ID.has(args[2]) || args[3] === undefined) {
+            out(`properties: ${[...NETWORK_PROP_BY_ID.keys()].join(', ')}`);
+            return;
+          }
+          const prop = NETWORK_PROP_BY_ID.get(args[2]);
+          const value = ['rate', 'latency'].includes(prop.kind) ? Number(args[3]) : positional.slice(3).join(' ');
+          if (prop.path[0] === 'control' && !args.includes('--yes')) {
+            const answer = await ask(`  ${args[2]} is on the control port: the unit may move to another address and drop this session. Type yes to write: `);
+            if (answer !== 'yes') return out('  not written');
+          }
+          await unit.readNetwork(); // learns the byte order the unit uses for addresses
+          report(args[2], '(unit)', await unit.setNetworkProperty(args[2], value), JSON.stringify);
+          return;
+        }
+        const { network, unanswered, asked } = await unit.readNetwork();
+        out(`addresses are sent ${unit.ipLittleEndian ? 'low byte first' : 'high byte first'}; ${asked - unanswered}/${asked} read`);
+        for (const [group, fields] of Object.entries(networkState(network) ?? {})) {
+          out(`${group}:`);
+          for (const [k, v] of Object.entries(fields)) out(`  ${k.padEnd(14)} ${v}`);
+        }
+        out(`writable: ${[...NETWORK_PROP_BY_ID.keys()].join(', ')}`);
       });
       break;
     case 'mute': {

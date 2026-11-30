@@ -1,4 +1,5 @@
 // The ADTQ's DMP property map — what is known about the device's address
+import { BAND_TUNING } from './band-ranges.js';
 // space, and the evidence grade of each entry. Everything here comes from the
 // enumeration and watch work recorded in the research notes
 // (ADTQ Mute/adtq_properties.md); nothing is inferred from value shape alone.
@@ -46,6 +47,7 @@ export const OBJ = Object.freeze({
   ANALOG_SENSITIVITY: 0x0612, // per channel: 01 Line (+28 dBV FS), 00 Aux (+18 dBV FS) (capture: the vendor software SET 01 for Line; 00 read on a channel on Aux)
   TONE_FREQ_HZ: 0x0127, // confirmed by read on an ADTD (2026-10-26): 2-byte Hz, 400 default; the AD4Q's address
   TONE_LEVEL_DB: 0x0128, // confirmed by read on an ADTD: signed byte dB, -128 = Off; the AD4Q's address
+  IDENTIFY: 0x0025, // from the unit's device description, not yet read on a unit: boolean, the channel's identify flash, get and set
 });
 
 /**
@@ -57,6 +59,7 @@ export const DEV = Object.freeze({
   MODEL: 0x01000000, // string: "ADTD"
   SERIAL: 0x01000002, // string: "VT262460384"
   NAME: 0x01000012, // string: the Device ID ("ADTD" by default)
+  IDENTIFY: 0x01000021, // byte: 1 while the unit flashes to identify itself (device description; not yet read on a unit)
   POWER_LOCK: 0x01000023, // byte: 1 locked
   FAN_ALWAYS_ON: 0x01000025, // byte: 0 Fan Mode Auto, 1 On
   UPTIME: 0x0100002b, // string: "0:07:08"
@@ -113,6 +116,43 @@ export const presetMenu = (model, codes) => (codes ?? []).map((code) => ({ code,
 export const presetName = (model, codes, code) => (code == null ? null : PRESET_NAMES[code] ?? `Mode ${code}`);
 /** A preset whose mixes share carriers: the RF side of a mix lives on its carrier channel. */
 export const isWidebandCode = (code) => /wideband/i.test(PRESET_NAMES[code] ?? '');
+
+/**
+ * How many mixes share one RF carrier in a preset: 4 in any "4-channel wideband" preset, 2 in
+ * any "2-channel wideband" one, otherwise 1 (each mix is its own carrier). "N frequencies" adds
+ * carriers, each with the full set of mixes; it does not split the mixes between them (the
+ * unit's own mode identifiers say so: "4-channel wideband, 2 frequencies" is 4 mixes on each of
+ * 2 RF channels). Read from the preset's name; 1 for a code with no name.
+ */
+export function mixesPerCarrier(code) {
+  const wide = /(\d)-channel wideband/.exec(PRESET_NAMES[code] ?? '');
+  return wide ? Number(wide[1]) : 1;
+}
+
+/**
+ * Every mix a wideband preset carries: mixes per carrier times its frequencies, so 8 in
+ * "4-channel wideband, 2 frequencies" and 16 in "…, 4 frequencies". The unit's channel table
+ * holds 16 on an ADTQ and 8 on an ADTD for this. Null for a preset that is not wideband or
+ * has no name (its mixes are the model's channels).
+ */
+export function mixesInPreset(code) {
+  const per = mixesPerCarrier(code);
+  if (per <= 1) return null;
+  const freqs = /(\d) frequencies/.exec(PRESET_NAMES[code] ?? '');
+  return per * (freqs ? Number(freqs[1]) : 1);
+}
+
+/**
+ * The channel a mix's RF settings live on when `mixes` share a carrier: mixes are packed onto
+ * carriers in order, so mixes 1-4 of any 4-channel wideband preset are on carrier 1, channel 1.
+ * Carrier n's RF objects are on channel n: the unit's per-carrier struct (RF_CH: 4 on an ADTQ,
+ * 2 on an ADTD) has the channel stride, and the vendor software turns a mix into a channel as
+ * (mix - 1) / mixes-per-carrier and addresses RF there. So in "4-channel wideband, 2
+ * frequencies" channel 2 is mix 2's name and audio and carrier 2's RF (mixes 5-8). The driver
+ * checks the result against which channels answer RF reads and falls back to the nearest
+ * answering channel below.
+ */
+export const carrierChannel = (ch, mixes) => (mixes > 1 ? Math.floor((ch - 1) / mixes) + 1 : ch);
 export const presetCode = (model, codes, name) => presetMenu(model, codes).find((p) => p.name === name)?.code ?? null;
 export const DEVICE_NAME_MAX = 31;
 /** Digital gain limits the unit accepts (an ADTD, 2026-10-26: -20 and +16 taken, -21 and +17 refused with SET_FAIL 5). */
@@ -152,12 +192,45 @@ const AUDIO_MODE_INDEX = Object.freeze({ stereo: 1, mono: 0 });
 const ENCRYPTION_BY_INDEX = Object.freeze({ 0: 'Off', 3: 'On' });
 
 export const FREQ_RASTER_KHZ = 25;
-// the UHF sanity range the reference tool guards with; the band limits of a
-// particular ADTQ are not readable over DMP, and the device refuses a
-// frequency outside its band (the read-back then shows it unchanged)
-export const FREQ_MIN_KHZ = 400_000;
-export const FREQ_MAX_KHZ = 1_000_000;
+export { BAND_TUNING };
+
+/** The tunable ranges of a band in a preset, `[[loKhz, hiKhz], …]`, or null for a band not in the table. */
+export function tunableRangesKhz(band, mixes = 1) {
+  const entry = typeof band === 'string' ? BAND_TUNING[band.trim().toUpperCase()] : null;
+  if (!entry) return null;
+  return (mixes >= 4 ? entry['4ch'] : mixes === 2 ? entry['2ch'] : null) ?? entry.base;
+}
+
+/** `[minKhz, maxKhz]` the band spans in any preset, or null. */
+export const bandRangeKhz = (band) => {
+  const ranges = tunableRangesKhz(band);
+  return ranges ? [ranges[0][0], ranges.at(-1)[1]] : null;
+};
+
+/**
+ * Whether `khz` can be tuned on `band` in a preset carrying `mixes` per carrier: on the 25 kHz
+ * raster and inside one of the band's ranges. `true` when the band is unknown (the unit decides).
+ */
+export function isTunableKhz(band, mixes, khz) {
+  if (khz % FREQ_RASTER_KHZ) return false;
+  const ranges = tunableRangesKhz(band, mixes);
+  return !ranges || ranges.some(([lo, hi]) => khz >= lo && khz <= hi);
+}
+
+/** The tunable range nearest to `khz` (the one it falls in, or the closest edge), or null. */
+export function nearestRangeKhz(band, mixes, khz) {
+  const ranges = tunableRangesKhz(band, mixes);
+  if (!ranges) return null;
+  const gap = ([lo, hi]) => (khz < lo ? lo - khz : khz > hi ? khz - hi : 0);
+  return ranges.reduce((best, r) => (gap(r) < gap(best) ? r : best));
+}
+
+// for a unit whose band is not known yet: the span of every band in the tables
+export const FREQ_MIN_KHZ = 470_000;
+export const FREQ_MAX_KHZ = 1_260_000;
 export const CHANNEL_NAME_MAX = 8;
+/** Characters the vendor software never puts in a channel name: its rule is 1-8 characters, none of `{` `}` `|`. */
+export const CHANNEL_NAME_FORBIDDEN = /[{}|]/g;
 export const INPUT_SOURCES = Object.freeze(['Rear Panel', 'Dante']);
 export const ANALOG_SENSITIVITIES = Object.freeze(['Aux (+18 dBV FS)', 'Line (+28 dBV FS)']);
 const byIndex = (list) => (v) => (v && v.length === 1 && v[0] < list.length ? list[v[0]] : null);
@@ -246,6 +319,7 @@ export const CHANNEL_PROPS = Object.freeze([
   { key: 'toneLevelDb', obj: OBJ.TONE_LEVEL_DB, decode: (v) => (v.length === 1 ? decodeInt(v, true) : null) },
   { key: 'inputSource', obj: OBJ.INPUT_SELECT, decode: byIndex(INPUT_SOURCES) },
   { key: 'analogSensitivity', obj: OBJ.ANALOG_SENSITIVITY, decode: byIndex(ANALOG_SENSITIVITIES) },
+  { key: 'identify', obj: OBJ.IDENTIFY, decode: (v) => (v.length === 1 ? v[0] === 1 : null) },
 ]);
 
 const decodeBool = (v) => (v && v.length === 1 ? v[0] === 1 : null);
@@ -271,18 +345,21 @@ export const encodePowerTable = (table) => {
 };
 export const DEVICE_PROPS = Object.freeze([
   { key: 'encryption', obj: OBJ.ENCRYPTION, channel: 1, decode: (v) => encryptionLabel(decodeInt(v)) },
-  { key: 'model', addr: DEV.MODEL, decode: decodeString },
-  { key: 'serial', addr: DEV.SERIAL, decode: decodeString },
+  // `fixed`: cannot change while a session lasts (a band or preset change restarts the unit), so
+  // read once per connection, not on every refresh
+  { key: 'model', addr: DEV.MODEL, decode: decodeString, fixed: true },
+  { key: 'serial', addr: DEV.SERIAL, decode: decodeString, fixed: true },
   { key: 'name', addr: DEV.NAME, decode: decodeString },
+  { key: 'identify', addr: DEV.IDENTIFY, decode: decodeBool },
   { key: 'powerLock', addr: DEV.POWER_LOCK, decode: decodeBool },
   { key: 'fanAlwaysOn', addr: DEV.FAN_ALWAYS_ON, decode: decodeBool },
   { key: 'uptime', addr: DEV.UPTIME, decode: decodeString },
-  { key: 'band', addr: DEV.BAND, decode: decodeString },
+  { key: 'band', addr: DEV.BAND, decode: decodeString, fixed: true },
   { key: 'panelLock', addr: DEV.PANEL_LOCK, decode: decodeBool },
   { key: 'opPreset', addr: DEV.OP_PRESET, decode: decodeByte },
   { key: 'rfModeCode', addr: DEV.RF_MODE_CODE, decode: decodeByte },
-  { key: 'rfModeList', addr: DEV.RF_MODE_LIST, decode: decodeModeList },
-  { key: 'rfPowerTable', addr: DEV.RF_POWER_TABLE, decode: decodePowerTable },
+  { key: 'rfModeList', addr: DEV.RF_MODE_LIST, decode: decodeModeList, fixed: true },
+  { key: 'rfPowerTable', addr: DEV.RF_POWER_TABLE, decode: decodePowerTable, fixed: true },
 ]);
 const DEVICE_PROP_BY_ADDR = new Map(DEVICE_PROPS.filter((p) => p.addr).map((p) => [p.addr, p]));
 
@@ -317,6 +394,14 @@ export const METER_PROPS = Object.freeze([
   { key: 'afDots', obj: OBJ.AF_DOTS_L, decode: decodeDots },
   { key: 'afRDots', obj: OBJ.AF_DOTS_R, decode: decodeDots },
 ]);
+
+const METER_PROP_BY_OBJ = new Map(METER_PROPS.map((p) => [p.obj, p]));
+/** A meter reading the unit pushed: `{ channel, key, value }`, or null for any other address. */
+export function decodeMeter(addr, value) {
+  const split = splitAddr(addr);
+  const prop = split && METER_PROP_BY_OBJ.get(split.obj);
+  return prop ? { channel: split.channel, key: prop.key, value: prop.decode(value) } : null;
+}
 
 const CHANNEL_PROP_BY_OBJ = new Map(CHANNEL_PROPS.map((p) => [p.obj, p]));
 

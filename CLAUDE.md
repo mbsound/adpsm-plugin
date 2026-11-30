@@ -131,7 +131,7 @@ One kind of write has been made from this port: channel names, which found
 that the name's read address is not writable and `0x0001` is. On 2026-09-09
 the audio level addresses were identified with programme on CH1 (a mono flip
 and a right-only feed, both predicted in advance) and pair B went on the card
-as the L/R meters, polled every 100 ms by default, with the panel's 7-dot meter byte
+as the L/R meters, subscribed to and pushed by the unit (polled, slowly, only when it pushes none), with the panel's 7-dot meter byte
 (`0x01d5`/`0x01d6`, a bitmask with a peak-hold dot, decoded against the panel
 through a gain sweep) alongside as `x.shure-adtq.afDots`. RF mute has not been written from this
 port; the Python tool it was ported from has muted the unit. The next step

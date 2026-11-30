@@ -153,11 +153,18 @@ test('the simulated unit is discovered, then owned and opened by the host', asyn
   assert.equal(device.channelCount, 4);
   assert.deepEqual(
     device.properties.map((p) => p.id),
-    ['mute', 'txPowerMode', 'audioMode', 'frequency', 'channelName', 'toneLevel', 'toneFrequency', 'gain', 'inputSource', 'analogSensitivity', 'rfEncryption', 'deviceName', 'fanMode', 'powerLock', 'panelLock', 'operationalPreset']
+    ['mute', 'txPowerMode', 'audioMode', 'frequency', 'channelName', 'toneLevel', 'toneFrequency', 'gain', 'inputSource', 'analogSensitivity', 'rfEncryption', 'deviceName', 'fanMode', 'powerLock', 'panelLock', 'operationalPreset',
+      'identify', 'identifyChannel',
+      'ipMode', 'staticIpAddress', 'staticSubnetMask', 'staticGateway',
+      'dantePrimaryIpMode', 'dantePrimaryStaticIpAddress', 'dantePrimaryStaticSubnetMask', 'dantePrimaryStaticGateway',
+      'danteSecondaryIpMode', 'danteSecondaryStaticIpAddress', 'danteSecondaryStaticSubnetMask', 'danteSecondaryStaticGateway',
+      'danteDeviceName', 'danteNetworkMode', 'danteLatency', 'danteSampleRate', 'danteEncoding']
   );
   assert.equal(device.properties.find((p) => p.id === 'gain').access, 'readWrite');
   assert.deepEqual(device.properties.find((p) => p.id === 'operationalPreset').value.options.slice(0, 2), ['4-channel wideband, spatial diversity', '4-channel wideband']);
   assert.deepEqual(device.properties.find((p) => p.id === 'gain').value, { type: 'number', min: -20, max: 16, step: 1, unit: 'dB' });
+  // the frequency limits are the unit's own band (G57, from the firmware's frequency table), not a UHF guess
+  assert.deepEqual(device.properties.find((p) => p.id === 'frequency').value, { type: 'number', min: 470.125, max: 607.875, step: 0.025, unit: 'MHz' });
   // the card files nodes by type, in this order: the stereo pair first, then
   // the readings that take its cells
   assert.deepEqual(
@@ -171,7 +178,9 @@ test('the simulated unit is discovered, then owned and opened by the host', asyn
       'indicator:mute',
     ]
   );
-  assert.equal(device.layout.device.length, 16);
+  // the unit's own readings and controls, then identify and the four network groups
+  assert.equal(device.layout.device.length, 22);
+  assert.deepEqual(device.layout.device.filter((n) => n.type === 'group').map((n) => n.label), ['Control network', 'Dante primary', 'Dante secondary', 'Dante']);
   // the 1.1 properties reach the host: the meter style, the mono label on
   // both meters, and what is kept for the list view
   assert.equal(device.layout.meterStyle, 'led');
@@ -188,6 +197,7 @@ test('the simulated unit is discovered, then owned and opened by the host', asyn
       'x.shure-adtq.afDots.right.bar',
       'x.shure-adtq.tone.level',
       'x.shure-adtq.tone.frequency',
+      'x.shure-adtq.identify',
     ]
   );
 
@@ -253,9 +263,11 @@ test('a command is accepted with 202 and the unit\'s read-back arrives as state'
   await waitFor(() => stateFor(stream.records, 'frequency').at(-1)?.value.channels[2] === 500.125, 2000, 'frequency');
   assert.equal(fake.frequencyKhz(2), 500125);
 
-  // outside the unit's band: the unit ignores it, the state stays what the unit reads
-  const refused = await request('POST', `${DEVICE_PATH}/commands`, { propertyId: 'frequency', channelIndex: 2, value: 700 });
-  assert.equal(refused.status, 202);
+  // outside the unit's band (G57 stops at 607.875 MHz): refused with the range, nothing sent
+  const refused = await request('POST', `${DEVICE_PATH}/commands`, { propertyId: 'frequency', channelIndex: 2, value: 610 });
+  assert.equal(refused.status, 400);
+  assert.equal(refused.body.error, 'bad_value');
+  assert.match(refused.body.detail ?? refused.body.message ?? JSON.stringify(refused.body), /470\.125\.\.607\.875 MHz/);
   await delay(300);
   assert.equal(fake.frequencyKhz(2), 500125);
   assert.equal(stateFor(stream.records, 'frequency').at(-1).value.channels[2], 500.125);
@@ -283,6 +295,13 @@ test('a command the unit cannot take is 400 with a reason', async () => {
   const badValue = await request('POST', `${DEVICE_PATH}/commands`, { propertyId: 'txPowerMode', channelIndex: 1, value: 'Max' });
   assert.equal(badValue.status, 400);
   assert.equal(badValue.body.error, 'bad_value');
+
+  // a channel name is said back rather than quietly changed: 1-8 characters, none of { } |
+  for (const value of ['', 'NINECHARS', 'a|b', 'Mon{1}']) {
+    const name = await request('POST', `${DEVICE_PATH}/commands`, { propertyId: 'channelName', channelIndex: 1, value });
+    assert.equal(name.status, 400, JSON.stringify(value));
+    assert.equal(name.body.error, 'bad_value');
+  }
 
   const notBool = await request('POST', `${DEVICE_PATH}/commands`, { propertyId: 'rfEncryption', value: 'yes' });
   assert.equal(notBool.status, 400);

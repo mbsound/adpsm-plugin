@@ -6,7 +6,8 @@ import { EventEmitter } from 'node:events';
 import * as P from './properties.js';
 import { AcnSession } from '../acn/session.js';
 import { onLocalSubnet } from '../netutil.js';
-import { DMP, DMP_FAIL_REASON } from '../acn/pdu.js';
+import * as N from './network.js';
+import { DMP, DMP_FAIL_REASON, dmpPdu } from '../acn/pdu.js';
 import { SLP_PORT, describeUacn, slpDiscover } from '../acn/slp.js';
 import {
   CHANNEL_COUNT,
@@ -105,6 +106,16 @@ export class AdtqDevice extends EventEmitter {
     this.lookup = lookup;
     this.log = log;
     this.identity = null;
+    // the unit's band (`G57`): from its advert at connect, then from the band it reports
+    this.band = null;
+    // the transmission-mode code of the current preset, once read: how many mixes share a carrier
+    this.rfModeCode = null;
+    // the audio meters the unit pushes once subscribed; see subscribeMeters
+    this.lastMeterEventAt = 0;
+    this.meterSubs = { asked: 0, rejected: 0 };
+    this.fixedProps = {};
+    // the byte order of the unit's 4-byte IP addresses, told from its own address in readNetwork
+    this.ipLittleEndian = false;
     this.session = null;
     this.closed = false;
   }
@@ -137,6 +148,7 @@ export class AdtqDevice extends EventEmitter {
         'If it is on the same network, the subnet masks disagree (the unit on 255.252.0.0 and this computer on a narrower mask, or the reverse); ' +
         'set this adapter to the mask the units use, or the session request will go to the default gateway and never reach the unit.');
     }
+    this.band = this.identity.band ?? null;
     this.log('info', `${this.host}: ${found.fctn ?? '?'} "${found.uacn ?? '?'}" port ${found.port} cid ${found.cidText}`);
     const session = new AcnSession({
       host: this.host,
@@ -149,7 +161,24 @@ export class AdtqDevice extends EventEmitter {
       ...this.sessionOptions,
     });
     session.on('dmp', (prop) => {
+      if (prop.vector === DMP.SUB_REJECT) {
+        this.meterSubs.rejected += 1;
+        return;
+      }
       if (prop.vector !== DMP.EVENT) return;
+      const meter = P.decodeMeter(prop.addr, prop.value);
+      if (meter) {
+        // a subscribed meter: the unit sends these on its own clock, no request needed
+        this.lastMeterEventAt = Date.now();
+        if (meter.value !== null) this.emit('meter', meter);
+        return;
+      }
+      const net = N.NETWORK_PROP_BY_ADDR.get(prop.addr >>> 0);
+      if (net) {
+        const value = N.decodeNetwork(net, prop.value, { littleEndian: this.ipLittleEndian });
+        if (value !== null) this.emit('change', { channel: null, key: net.key, value });
+        return;
+      }
       const decoded = decodeProp(prop.addr, prop.value);
       if (decoded && decoded.value !== null) this.emit('change', decoded);
     });
@@ -160,6 +189,12 @@ export class AdtqDevice extends EventEmitter {
     session.on('error', (err) => this.emit('error', err));
     this.session = session;
     await session.open();
+    // the preset and the band decide which channel carries each mix and what can be tuned: learn
+    // them before anything is read or written (two GETs; a refresh keeps them current)
+    const [mode, band] = await Promise.all([session.get(P.DEV.RF_MODE_CODE), session.get(P.DEV.BAND)]);
+    if (mode?.vector === DMP.GET_REPLY && mode.value.length === 1) this.rfModeCode = mode.value[0];
+    const bandText = band?.vector === DMP.GET_REPLY ? decodeString(band.value) : null;
+    if (P.bandRangeKhz(bandText)) this.band = bandText.trim().toUpperCase();
     return this.identity;
   }
 
@@ -207,18 +242,29 @@ export class AdtqDevice extends EventEmitter {
       const { ch, prop } = plan.get(addr);
       if (reply.vector === DMP.GET_REPLY) out[ch][prop.key] = prop.decode(reply.value);
     }
-    // Wideband presets: a mix channel is refused (GET_FAIL, not silence) on every RF object and
-    // belongs to the nearest carrier channel below it, whose frequency, group, power and mute it
-    // shares. `carrier` names that channel; on a carrier, or in a narrowband preset, it is the
-    // channel itself. An ADTD's channels 3-4 are refused on everything and stay empty.
-    let carrier = null;
+    // Wideband presets: several mixes share one RF carrier, whose frequency, group, power and
+    // mute they all show. `carrier` names the channel that carrier's RF objects live on; on a
+    // carrier, or in a narrowband preset, it is the channel itself.
+    //
+    // The preset says where the carrier is (`carrierChannel`): mixes are packed onto carriers in
+    // order, 4 (or 2) to a carrier whatever the number of frequencies, so every mix shown here
+    // is on carrier 1, channel 1. That is taken when the unit answers RF reads on that channel. Otherwise (preset unknown, or the unit lays it out differently) a mix that is
+    // refused on RF objects (GET_FAIL, not silence) belongs to the nearest channel below that
+    // answers. An ADTD's channels 3-4 are refused on everything and stay empty.
+    const answersRf = (ch) => replies.get(chanAddr(ch, OBJ.FREQ_KHZ))?.vector === DMP.GET_REPLY;
+    const raw = Object.fromEntries(channels.map((ch) => [ch, { ...out[ch] }]));
+    const mixes = P.mixesPerCarrier(this.rfModeCode);
+    let nearest = null;
     for (const ch of [...channels].sort((a, b) => a - b)) {
-      const freq = replies.get(chanAddr(ch, OBJ.FREQ_KHZ));
-      if (freq && freq.vector === DMP.GET_REPLY) { carrier = ch; out[ch].carrier = ch; continue; }
-      if (freq && freq.vector === DMP.GET_FAIL && carrier !== null && out[ch].name !== null) {
-        for (const prop of CHANNEL_PROPS) if (prop.rf) out[ch][prop.key] = out[carrier][prop.key];
-        out[ch].carrier = carrier;
-      } else out[ch].carrier = null;
+      const expected = P.carrierChannel(ch, mixes);
+      const own = answersRf(ch);
+      let carrier = null;
+      if (out[ch].name !== null && expected !== ch && raw[expected] && answersRf(expected)) carrier = expected;
+      else if (own) carrier = ch;
+      else if (replies.get(chanAddr(ch, OBJ.FREQ_KHZ))?.vector === DMP.GET_FAIL && nearest !== null && out[ch].name !== null) carrier = nearest;
+      if (own) nearest = ch;
+      out[ch].carrier = carrier;
+      if (carrier !== null && carrier !== ch) for (const prop of CHANNEL_PROPS) if (prop.rf) out[ch][prop.key] = raw[carrier][prop.key];
     }
     return { channels: out, unanswered: unanswered.length, asked: addrs.length };
   }
@@ -250,20 +296,56 @@ export class AdtqDevice extends EventEmitter {
     return { channels: out, unanswered: unanswered.length, asked: addrs.length };
   }
 
-  /** Device-wide properties: `{ encryption }`. */
-  async readDevice() {
+  /**
+   * Asks the unit to push its audio meters: one SUBSCRIBE per meter address, the way the
+   * vendor software gets them. The unit then sends each as an EVENT on its own clock (its meter
+   * throttle, 100 ms by default), which arrive as `meter` events here; reading them by GET
+   * instead costs a request, a reply and an acknowledgement per value, ten times a second.
+   * Nothing is awaited: `metersPushed` says whether readings are arriving, and a caller polls
+   * (slowly) for as long as they are not.
+   */
+  subscribeMeters(channels = channelList(this.channels)) {
+    const session = this.requireSession();
+    this.meterSubs = { asked: 0, rejected: 0 };
+    for (const ch of channels) {
+      for (const prop of METER_PROPS) {
+        session.sendDmp(dmpPdu(DMP.SUBSCRIBE, chanAddr(ch, prop.obj)));
+        this.meterSubs.asked += 1;
+      }
+    }
+  }
+
+  /** True while the unit has pushed a meter reading within `withinMs`. */
+  metersPushed(withinMs = 1500) {
+    return Date.now() - this.lastMeterEventAt < withinMs;
+  }
+
+  /**
+   * Device-wide properties: `{ encryption, name, … }`. The ones that cannot change during a
+   * session (model, serial, band, the preset list, the power table) are read on the first call
+   * and answered from that afterwards; `fresh` reads them again.
+   */
+  async readDevice({ fresh = false } = {}) {
     const session = this.requireSession();
     const out = {};
     for (const prop of DEVICE_PROPS) {
+      if (prop.fixed && !fresh && this.fixedProps[prop.key] != null) {
+        out[prop.key] = this.fixedProps[prop.key];
+        continue;
+      }
       const reply = await session.get(prop.addr ?? chanAddr(prop.channel, prop.obj));
       out[prop.key] = reply && reply.vector === DMP.GET_REPLY ? prop.decode(reply.value) : null;
+      if (prop.fixed && out[prop.key] != null) this.fixedProps[prop.key] = out[prop.key];
     }
+    if (P.bandRangeKhz(out.band)) this.band = out.band.trim().toUpperCase();
+    if (out.rfModeCode !== null && out.rfModeCode !== undefined) this.rfModeCode = out.rfModeCode;
     return out;
   }
 
   async readAll() {
-    const channels = await this.readChannels();
+    // the device first: the preset decides which channel carries each mix's RF settings
     const device = await this.readDevice();
+    const channels = await this.readChannels();
     return { ...channels, device };
   }
 
@@ -280,10 +362,36 @@ export class AdtqDevice extends EventEmitter {
     return writeResult(r, r.after && r.after.length === 1 ? r.after[0] === 1 : null);
   }
 
-  /** Frequency in MHz, quantised to the 25 kHz raster and clamped to UHF. */
+  /** The ranges the unit can tune in its current preset, `[[loMhz, hiMhz], …]`; null while its band is unknown. */
+  tunableRangesMhz() {
+    const ranges = P.tunableRangesKhz(this.band, P.mixesPerCarrier(this.rfModeCode));
+    return ranges ? ranges.map((r) => r.map(khzToMhz)) : null;
+  }
+
+  /**
+   * Why `mhz` cannot be tuned in the unit's band and current preset, or null when it can (or
+   * when the band is unknown and the unit has to decide). Names the nearest range that works.
+   */
+  untunableReason(mhz) {
+    const khz = clampKhz(quantizeKhz(mhzToKhz(mhz)));
+    const mixes = P.mixesPerCarrier(this.rfModeCode);
+    if (P.isTunableKhz(this.band, mixes, khz)) return null;
+    const [lo, hi] = P.nearestRangeKhz(this.band, mixes, khz);
+    const where = mixes > 1 ? ` in a ${mixes === 2 ? 'two-mixes-per-carrier' : '4-channel'} wideband preset` : '';
+    return `${khzToMhz(khz)} MHz cannot be tuned on band ${this.band}${where}; the nearest tunable range is ${khzToMhz(lo)}..${khzToMhz(hi)} MHz`;
+  }
+
+  /**
+   * Frequency in MHz, quantised to the 25 kHz raster. A frequency the unit's band cannot tune in
+   * its current preset is refused with a RangeError rather than sent: the unit ignores it and the
+   * read-back would only show the old one. Bands have holes, and a wideband carrier has to stay
+   * inside one TV channel and clear of the band edges.
+   */
   async setFrequencyMhz(channel, mhz) {
     const session = this.requireSession();
     const khz = clampKhz(quantizeKhz(mhzToKhz(mhz)));
+    const reason = this.untunableReason(mhz);
+    if (reason) throw new RangeError(reason);
     const r = await session.set(chanAddr(channel, OBJ.FREQ_KHZ), encodeU32(khz));
     return {
       ...writeResult(r, r.after && r.after.length === 4 ? khzToMhz(r.after.readUInt32BE(0)) : null),
@@ -314,7 +422,8 @@ export class AdtqDevice extends EventEmitter {
    */
   async setChannelName(channel, name) {
     const session = this.requireSession();
-    const clean = String(name).replace(/[^\x20-\x7e]/g, '').slice(0, CHANNEL_NAME_MAX);
+    const clean = String(name).replace(/[^\x20-\x7e]/g, '').replace(P.CHANNEL_NAME_FORBIDDEN, '').slice(0, CHANNEL_NAME_MAX);
+    if (!clean.trim()) throw new RangeError(`a channel name needs 1-${CHANNEL_NAME_MAX} printable characters`);
     const r = await session.set(chanAddr(channel, OBJ.CHAN_NAME_ALT), encodeString(clean));
     return writeResult(r, r.after ? decodeString(r.after) : null);
   }
@@ -378,6 +487,66 @@ export class AdtqDevice extends EventEmitter {
     return session.set(addr, encodeU8(on ? 1 : 0)).then((r) => writeResult(r, r.after && r.after.length === 1 ? r.after[0] === 1 : null));
   }
 
+  /** The unit's identify flash (its front panel flashes until it is switched off). */
+  setIdentify(on) {
+    return this.#setDeviceFlag(P.DEV.IDENTIFY, on);
+  }
+
+  /** One channel's identify flash. */
+  async setChannelIdentify(channel, on) {
+    const session = this.requireSession();
+    const r = await session.set(chanAddr(channel, OBJ.IDENTIFY), encodeU8(on ? 1 : 0));
+    return writeResult(r, r.after && r.after.length === 1 ? r.after[0] === 1 : null);
+  }
+
+  // -- the network side: the control port, the two Dante ports, the Dante device settings ------
+
+  /**
+   * Every network property, flat by key: `{ controlMode: 'DHCP', controlAddress: '10.0.0.20', … }`,
+   * null where the unit gave no value. The MAC addresses are read once. The unit holds IP
+   * addresses as 4-byte numbers; which end comes first is told from the control port's own
+   * address, which is the address this session talks to.
+   */
+  async readNetwork({ fresh = false } = {}) {
+    const session = this.requireSession();
+    const wanted = N.NETWORK_PROPS.filter((p) => fresh || !(p.fixed && this.fixedProps[p.key] != null));
+    const { replies, unanswered } = await session.getMany(wanted.map((p) => p.addr));
+    const own = replies.get(0x01010102);
+    if (own?.vector === DMP.GET_REPLY && own.value.length === 4) {
+      const forwards = [...own.value].join('.');
+      const backwards = [...own.value].reverse().join('.');
+      if (forwards !== this.host && backwards === this.host) this.ipLittleEndian = true;
+      else if (forwards === this.host) this.ipLittleEndian = false;
+    }
+    const out = {};
+    for (const prop of N.NETWORK_PROPS) {
+      const reply = replies.get(prop.addr);
+      let value = reply?.vector === DMP.GET_REPLY ? N.decodeNetwork(prop, reply.value, { littleEndian: this.ipLittleEndian }) : null;
+      if (prop.fixed) {
+        if (value !== null) this.fixedProps[prop.key] = value;
+        else value = this.fixedProps[prop.key] ?? null;
+      }
+      out[prop.key] = value;
+    }
+    return { network: out, unanswered: unanswered.length, asked: wanted.length };
+  }
+
+  /**
+   * Writes one network property by its id (`ipMode`, `staticIpAddress`, `danteSampleRate`, …) and
+   * reads it back. Changing the control port's mode or address can move the unit to another
+   * address: the session then drops and the read-back never comes (`value: null`).
+   */
+  async setNetworkProperty(id, value) {
+    const session = this.requireSession();
+    const prop = N.NETWORK_PROP_BY_ID.get(id);
+    if (!prop) throw new RangeError(`no network property ${id}`);
+    const bad = N.networkValueError(prop, value);
+    if (bad) throw new RangeError(`${id} expects ${bad}`);
+    const order = { littleEndian: this.ipLittleEndian };
+    const r = await session.set(prop.addr, N.encodeNetwork(prop, value, order));
+    return { ...writeResult(r, r.after ? N.decodeNetwork(prop, r.after, order) : null), key: prop.key };
+  }
+
   setPowerLock(on) {
     return this.#setDeviceFlag(P.DEV.POWER_LOCK, on);
   }
@@ -401,7 +570,11 @@ export class AdtqDevice extends EventEmitter {
     if (!codes.includes(n)) throw new RangeError(`preset must be one of ${codes.join(', ')}`);
     const r = await session.set(P.DEV.RF_MODE_CODE, encodeU8(n), 1500);
     if (r.refused) return writeResult(r, r.after && r.after.length === 1 ? r.after[0] : null);
-    if (r.after && r.after.length === 1) return { ok: r.after[0] === n, value: r.after[0] };
+    if (r.after && r.after.length === 1) {
+      this.rfModeCode = r.after[0];
+      return { ok: r.after[0] === n, value: r.after[0] };
+    }
+    this.rfModeCode = n;
     return { ok: true, value: n, restarting: true };
   }
 

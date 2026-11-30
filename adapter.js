@@ -24,6 +24,7 @@ import {
   TX_POWER_MODES,
 } from './driver/adtq/properties.js';
 import * as P from './driver/adtq/properties.js';
+import * as N from './driver/adtq/network.js';
 import { SLP_PORT, SlpBrowser, describeUacn } from './driver/acn/slp.js';
 import { FakeAdtq } from './driver/fake/fake-adtq.js';
 import { isIpv4, parseAddressList } from './driver/netutil.js';
@@ -45,19 +46,30 @@ export const CARRIER_KEY = 'x.shure-adtq.carrier';
 export const INPUT_KEY = 'x.shure-adtq.input';
 /** The tone generator per channel: { level: 'Off' | dB, frequency: Hz }. */
 export const TONE_KEY = 'x.shure-adtq.tone';
+/** Per channel: true while that channel's identify flash is on. */
+export const IDENTIFY_KEY = 'x.shure-adtq.identify';
+export const NETWORK_KEY = N.NETWORK_KEY;
+// the network block changes rarely and the unit pushes its changes: re-read it only every so
+// many settings refreshes (a minute at the default interval)
+const NETWORK_REFRESH_EVERY = 12;
 export const FAN_MODES = Object.freeze(['Automatic', 'Always on']);
 const fanModeOf = (alwaysOn) => (alwaysOn == null ? undefined : alwaysOn ? FAN_MODES[1] : FAN_MODES[0]);
 /** The settings that live on the unit rather than on a channel. */
-const DEVICE_PROPERTIES = new Set(['deviceName', 'fanMode', 'powerLock', 'panelLock', 'operationalPreset', 'rfEncryption']);
+const DEVICE_PROPERTIES = new Set(['deviceName', 'fanMode', 'powerLock', 'panelLock', 'operationalPreset', 'rfEncryption', 'identify', ...N.NETWORK_PROP_BY_ID.keys()]);
 export const NET_ID_PREFIX = 'net:';
 export const SIM_DEVICE_ID = 'sim:adtq';
 
-const DEFAULT_POLL_MS = 2000;
+// every setting is pushed by the unit as an EVENT when it changes, so the refresh is a safety
+// net, not the way changes arrive
+const DEFAULT_POLL_MS = 5000;
 const MIN_POLL_MS = 500;
 const MAX_POLL_MS = 30000;
-// the audio meters: sixteen GETs per tick, no retry, reported as `meters`;
-// a tick costs the unit ~30 ms, so 100 ms leaves room for the settings refresh
+// the audio meters: the unit pushes them once subscribed and they are reported every tick. Only
+// while it pushes none are they read by GET (sixteen requests, replies and acknowledgements a
+// pass on an ADTQ), and then no faster than METER_POLL_FLOOR_MS: at 100 ms that polling was
+// ~600 packets a second per unit, which is what loaded large networks.
 const DEFAULT_METER_MS = 100;
+const METER_POLL_FLOOR_MS = 500;
 const MIN_METER_MS = 50;
 const MAX_METER_MS = 1000;
 // how long the SLP browse keeps running after the shell last asked
@@ -218,7 +230,9 @@ export function resolveHost(device) {
   throw new Error('an ADTQ needs an IP address (the "IP address" field)');
 }
 
-const propertyDescriptors = (model, modeList) => {
+const propertyDescriptors = (model, modeList, band) => {
+  // the band's span; holes and wideband limits are checked when a frequency is set
+  const range = P.bandRangeKhz(band) ?? [FREQ_MIN_KHZ, FREQ_MAX_KHZ];
   const channel = (id, value, extra = {}) => ({
     id,
     scope: 'channel',
@@ -233,8 +247,9 @@ const propertyDescriptors = (model, modeList) => {
     channel('audioMode', { type: 'enum', options: [...AUDIO_MODES] }, { stateBinding: { key: 'audioModes', path: ['txMode'] } }),
     channel('frequency', {
       type: 'number',
-      min: FREQ_MIN_KHZ / 1000,
-      max: FREQ_MAX_KHZ / 1000,
+      // the unit's own band, from the firmware's frequency table
+      min: range[0] / 1000,
+      max: range[1] / 1000,
       step: FREQ_RASTER_KHZ / 1000,
       unit: 'MHz',
     }),
@@ -264,6 +279,19 @@ const propertyDescriptors = (model, modeList) => {
     // change and every channel goes off air for the restart. The options are the presets this
     // unit's band offers, read from the unit at open.
     { id: 'operationalPreset', scope: 'device', access: 'readWrite', stateBinding: { key: UNIT_KEY, path: ['operationalPreset'] }, value: { type: 'enum', options: P.presetMenu(model, modeList).map((p) => p.name) } },
+    // identify: the unit (or one channel) flashes on its front panel until switched off again
+    { id: 'identify', scope: 'device', access: 'readWrite', stateBinding: { key: UNIT_KEY, path: ['identify'] }, value: { type: 'boolean' } },
+    channel('identifyChannel', { type: 'boolean' }, { stateBinding: { key: IDENTIFY_KEY } }),
+    // the network side, from the unit's device description: the control port, both Dante ports
+    // and the Dante device settings. A change to the control port's mode or address can move
+    // the unit to another address, and the session with it drops.
+    ...N.NETWORK_PROPS.filter((p) => p.id).map((p) => ({
+      id: p.id,
+      scope: 'device',
+      access: 'readWrite',
+      stateBinding: { key: NETWORK_KEY, path: [...p.path] },
+      value: N.networkValueDescriptor(p),
+    })),
   ];
 };
 
@@ -302,6 +330,11 @@ class AdtqMonitoringAdapter {
     this.polling = null;
     this.meterTimer = null;
     this.metering = null;
+    this.pushedMeters = {};
+    this.meterLatest = {};
+    this.metersArePushed = null;
+    this.refreshCount = 0;
+    this.lastMeterPollAt = 0;
     this.closed = false;
     this.lastRefreshAt = 0;
     // assigned by the shell before open()
@@ -329,6 +362,14 @@ class AdtqMonitoringAdapter {
       log: (level, message) => this.log(level, message),
     });
     unit.on('change', (change) => this.applyChange(change));
+    unit.on('meter', ({ channel, key, value }) => {
+      if (channel > this.channels) return;
+      // the unit sends a side only when it has something to say; a channel that moved is
+      // reported whole, from the last value of each side
+      const latest = (this.meterLatest[channel] ??= {});
+      latest[key] = value;
+      this.pushedMeters[channel] = latest;
+    });
     let why = null;
     unit.on('dropped', () => this.fatal(new Error(`the control session with the ADTQ at ${this.host} dropped${why ? ` (${why})` : ''}`)));
     unit.on('leaving', () => this.fatal(new Error(`the ADTQ at ${this.host} left the session`)));
@@ -347,6 +388,7 @@ class AdtqMonitoringAdapter {
     }
     this.onState?.('deviceName', this.identity.label ?? this.identity.model ?? 'ADTQ');
     this.onState?.('connection', { connected: true, since: new Date().toISOString() });
+    unit.subscribeMeters();
     await this.refresh({ initial: true });
     this.pollTimer = setInterval(() => this.refresh().catch(() => {}), this.pollIntervalMs);
     this.pollTimer.unref?.();
@@ -354,7 +396,7 @@ class AdtqMonitoringAdapter {
     this.meterTimer.unref?.();
     return {
       channelCount: this.channels,
-      properties: propertyDescriptors(this.identity.model, this.state.device.rfModeList),
+      properties: propertyDescriptors(this.identity.model, this.state.device.rfModeList, this.unit?.band),
       identity: { model: this.identity.model ?? 'ADTQ', firmware: null },
     };
   }
@@ -385,6 +427,13 @@ class AdtqMonitoringAdapter {
     this.polling = (async () => {
       const all = await this.unit.readAll();
       if (this.closed) return;
+      // the network block: at open, then only now and then (its changes arrive as EVENTs)
+      if (this.refreshCount % NETWORK_REFRESH_EVERY === 0 && all.unanswered < all.asked) {
+        const { network } = await this.unit.readNetwork();
+        if (this.closed) return;
+        for (const [k, v] of Object.entries(network)) if (v !== null) this.state.device[k] = v;
+      }
+      this.refreshCount += 1;
       if (all.unanswered === all.asked) {
         // nothing at all came back: one more cheap probe, then call it dead
         const probe = await this.unit.readChannels([1]);
@@ -407,6 +456,15 @@ class AdtqMonitoringAdapter {
             'The network between this machine and the ADTQ is dropping packets; values shown may be stale.',
         });
       }
+      const carried = P.mixesInPreset(all.device.rfModeCode ?? this.unit?.rfModeCode);
+      if (carried && carried > this.channels) {
+        warnings.push({
+          id: 'hidden-mixes',
+          severity: 'info',
+          message:
+            `The unit's preset carries ${carried} mixes; only mixes 1-${this.channels} (the first carrier) are shown and controllable here.`,
+        });
+      }
       this.onWarnings?.(warnings);
       if (initial) this.log('info', `${this.identity.name ?? this.host}: ${all.asked - all.unanswered}/${all.asked} properties read`);
     })().finally(() => {
@@ -425,27 +483,48 @@ class AdtqMonitoringAdapter {
    */
   async pollMeters() {
     if (this.metering || this.closed || !this.unit?.connected) return this.metering;
+    const pushed = this.unit.metersPushed();
+    if (pushed !== this.metersArePushed) {
+      this.metersArePushed = pushed;
+      this.log('info', pushed
+        ? `${this.host}: audio meters are pushed by the unit; not polling them`
+        : `${this.host}: the unit is pushing no audio meters; reading them every ${Math.max(this.meterIntervalMs, METER_POLL_FLOOR_MS)} ms`);
+    }
+    if (pushed) {
+      // what the unit sent since the last tick; nothing was asked for
+      const channels = this.pushedMeters;
+      this.pushedMeters = {};
+      this.reportMeters(channels);
+      return null;
+    }
+    if (Date.now() - this.lastMeterPollAt < Math.max(this.meterIntervalMs, METER_POLL_FLOOR_MS)) return null;
+    this.lastMeterPollAt = Date.now();
     this.metering = (async () => {
       const { channels } = await this.unit.readMeters();
       if (this.closed) return;
-      const out = {};
-      const dots = {};
-      for (const [n, m] of Object.entries(channels)) {
-        const reading = {};
-        if (m.afDb !== null) reading.af = m.afDb;
-        if (m.afRDb !== null) reading.afR = m.afRDb;
-        if (Object.keys(reading).length) out[n] = reading;
-        const d = {};
-        if (m.afDots) d.left = m.afDots;
-        if (m.afRDots) d.right = m.afRDots;
-        if (Object.keys(d).length) dots[n] = d;
-      }
-      if (Object.keys(out).length) this.onState?.('meters', { timestamp: Date.now(), channels: out });
-      if (Object.keys(dots).length) this.onState?.(AF_DOTS_KEY, { channels: dots });
+      this.reportMeters(channels);
     })().finally(() => {
       this.metering = null;
     });
     return this.metering;
+  }
+
+  /** Reports `{ n: { afDb, afRDb, afDots, afRDots } }`; a field that is null or absent is left out. */
+  reportMeters(channels) {
+    const out = {};
+    const dots = {};
+    for (const [n, m] of Object.entries(channels)) {
+      const reading = {};
+      if (m.afDb != null) reading.af = m.afDb;
+      if (m.afRDb != null) reading.afR = m.afRDb;
+      if (Object.keys(reading).length) out[n] = reading;
+      const d = {};
+      if (m.afDots) d.left = m.afDots;
+      if (m.afRDots) d.right = m.afRDots;
+      if (Object.keys(d).length) dots[n] = d;
+    }
+    if (Object.keys(out).length) this.onState?.('meters', { timestamp: Date.now(), channels: out });
+    if (Object.keys(dots).length) this.onState?.(AF_DOTS_KEY, { channels: dots });
   }
 
   mergeChannel(n, props) {
@@ -489,12 +568,15 @@ class AdtqMonitoringAdapter {
     if (enc) emit('rfEncryption', { mode: enc, enabled: enc === 'On' });
     emit(INPUT_KEY, this.channelMap((ch) => (ch.inputSource == null && ch.analogSensitivity == null ? undefined : { source: ch.inputSource ?? undefined, sensitivity: ch.analogSensitivity ?? undefined })));
     emit(TONE_KEY, this.channelMap((ch) => (ch.toneLevelDb == null && ch.toneFreqHz == null ? undefined : { level: P.toneLevelLabel(ch.toneLevelDb) ?? undefined, frequency: ch.toneFreqHz ?? undefined })));
+    emit(IDENTIFY_KEY, this.channelMap((ch) => ch.identify));
     const dev = this.state.device;
+    const network = N.networkState(dev);
+    if (network) emit(NETWORK_KEY, network);
     if (dev.name) emit('deviceName', dev.name);
     if (dev.model || dev.band || dev.fanAlwaysOn != null) {
       emit(UNIT_KEY, {
         model: dev.model, serial: dev.serial, band: dev.band, uptime: dev.uptime, deviceId: dev.name,
-        fanMode: fanModeOf(dev.fanAlwaysOn), powerLock: dev.powerLock, panelLock: dev.panelLock,
+        fanMode: fanModeOf(dev.fanAlwaysOn), powerLock: dev.powerLock, panelLock: dev.panelLock, identify: dev.identify ?? undefined,
         operationalPreset: P.presetName(dev.model, dev.rfModeList, dev.rfModeCode) ?? undefined,
         rfPower: dev.rfPowerTable && dev.rfModeCode != null ? dev.rfPowerTable[String(dev.rfModeCode)] : undefined,
       });
@@ -535,13 +617,18 @@ class AdtqMonitoringAdapter {
         result = await unit.setAudioMode(channelIndex, value);
         key = 'audioMode';
         break;
-      case 'frequency':
+      case 'frequency': {
         if (!isNum(value)) throw badValue(propertyId, 'a number in MHz');
+        const reason = unit.untunableReason(value);
+        if (reason) throw new HttpError(400, 'bad_value', reason);
         result = await unit.setFrequencyMhz(rfChannel, value);
         key = 'frequencyMhz';
         break;
+      }
       case 'channelName':
-        if (typeof value !== 'string') throw badValue(propertyId, 'a string');
+        // said back to the caller rather than quietly changed: the name that lands is the name asked for
+        if (typeof value !== 'string' || !value.trim() || value.length > CHANNEL_NAME_MAX || /[^\x20-\x7e]/.test(value) || /[{}|]/.test(value))
+          throw badValue(propertyId, `1-${CHANNEL_NAME_MAX} printable ASCII characters, none of { } |`);
         result = await unit.setChannelName(channelIndex, value);
         key = 'name';
         break;
@@ -601,8 +688,25 @@ class AdtqMonitoringAdapter {
         result = await unit.setEncryption(value);
         key = 'encryption';
         break;
-      default:
-        throw new HttpError(400, 'unknown_property', `No property ${propertyId} on ${PRODUCT}`);
+      case 'identify':
+        if (typeof value !== 'boolean') throw badValue(propertyId, 'true or false');
+        result = await unit.setIdentify(value);
+        key = 'identify';
+        break;
+      case 'identifyChannel':
+        if (typeof value !== 'boolean') throw badValue(propertyId, 'true or false');
+        result = await unit.setChannelIdentify(channelIndex, value);
+        key = 'identify';
+        break;
+      default: {
+        const net = N.NETWORK_PROP_BY_ID.get(propertyId);
+        if (!net) throw new HttpError(400, 'unknown_property', `No property ${propertyId} on ${PRODUCT}`);
+        const bad = N.networkValueError(net, value);
+        if (bad) throw badValue(propertyId, bad);
+        result = await unit.setNetworkProperty(propertyId, value);
+        key = net.key;
+        if (result.value === null && net.path[0] === 'control') this.log('info', `${this.host}: ${propertyId} set to ${JSON.stringify(value)}; the unit may have moved to another address, in which case this session drops and the unit is found again by discovery`);
+      }
     }
     if (result.refused) {
       this.log('warn', `${propertyId} on channel ${channelIndex}: the unit refused ${JSON.stringify(value)} (SET_FAIL ${result.refused})`);

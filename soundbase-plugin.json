@@ -225,6 +225,18 @@
           {
             "type": "control",
             "propertyId": "analogSensitivity"
+          },
+          {
+            "type": "indicator",
+            "bind": "x.shure-adtq.identify",
+            "label": "Identify",
+            "tone": "info",
+            "region": "detail"
+          },
+          {
+            "type": "control",
+            "propertyId": "identifyChannel",
+            "label": "Identify (flash)"
           }
         ],
         "device": [
@@ -312,6 +324,238 @@
           {
             "type": "control",
             "propertyId": "operationalPreset"
+          },
+          {
+            "type": "indicator",
+            "bind": "x.shure-adtq.unit.identify",
+            "label": "Identify",
+            "tone": "info"
+          },
+          {
+            "type": "control",
+            "propertyId": "identify",
+            "label": "Identify (flash)"
+          },
+          {
+            "type": "group",
+            "label": "Control network",
+            "direction": "column",
+            "children": [
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.control.address",
+                "label": "IP address",
+                "format": "text"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.control.subnet",
+                "label": "Subnet mask",
+                "format": "text"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.control.gateway",
+                "label": "Gateway",
+                "format": "text"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.control.mac",
+                "label": "MAC",
+                "format": "text"
+              },
+              {
+                "type": "control",
+                "propertyId": "ipMode",
+                "label": "IP mode"
+              },
+              {
+                "type": "control",
+                "propertyId": "staticIpAddress",
+                "label": "Static IP address"
+              },
+              {
+                "type": "control",
+                "propertyId": "staticSubnetMask",
+                "label": "Static subnet mask"
+              },
+              {
+                "type": "control",
+                "propertyId": "staticGateway",
+                "label": "Static gateway"
+              }
+            ]
+          },
+          {
+            "type": "group",
+            "label": "Dante primary",
+            "direction": "column",
+            "children": [
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.dantePrimary.address",
+                "label": "IP address",
+                "format": "text"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.dantePrimary.subnet",
+                "label": "Subnet mask",
+                "format": "text"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.dantePrimary.gateway",
+                "label": "Gateway",
+                "format": "text"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.dantePrimary.mac",
+                "label": "MAC",
+                "format": "text"
+              },
+              {
+                "type": "control",
+                "propertyId": "dantePrimaryIpMode",
+                "label": "IP mode"
+              },
+              {
+                "type": "control",
+                "propertyId": "dantePrimaryStaticIpAddress",
+                "label": "Static IP address"
+              },
+              {
+                "type": "control",
+                "propertyId": "dantePrimaryStaticSubnetMask",
+                "label": "Static subnet mask"
+              },
+              {
+                "type": "control",
+                "propertyId": "dantePrimaryStaticGateway",
+                "label": "Static gateway"
+              }
+            ]
+          },
+          {
+            "type": "group",
+            "label": "Dante secondary",
+            "direction": "column",
+            "children": [
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.danteSecondary.address",
+                "label": "IP address",
+                "format": "text"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.danteSecondary.subnet",
+                "label": "Subnet mask",
+                "format": "text"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.danteSecondary.gateway",
+                "label": "Gateway",
+                "format": "text"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.danteSecondary.mac",
+                "label": "MAC",
+                "format": "text"
+              },
+              {
+                "type": "control",
+                "propertyId": "danteSecondaryIpMode",
+                "label": "IP mode"
+              },
+              {
+                "type": "control",
+                "propertyId": "danteSecondaryStaticIpAddress",
+                "label": "Static IP address"
+              },
+              {
+                "type": "control",
+                "propertyId": "danteSecondaryStaticSubnetMask",
+                "label": "Static subnet mask"
+              },
+              {
+                "type": "control",
+                "propertyId": "danteSecondaryStaticGateway",
+                "label": "Static gateway"
+              }
+            ]
+          },
+          {
+            "type": "group",
+            "label": "Dante",
+            "direction": "column",
+            "children": [
+              {
+                "type": "indicator",
+                "bind": "x.shure-adtq.network.dante.clockMaster",
+                "label": "Clock leader",
+                "tone": "info"
+              },
+              {
+                "type": "indicator",
+                "bind": "x.shure-adtq.network.dante.nameConflict",
+                "label": "Name conflict",
+                "tone": "warning"
+              },
+              {
+                "type": "indicator",
+                "bind": "x.shure-adtq.network.dante.locked",
+                "label": "Device lock",
+                "tone": "info"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.dante.domain",
+                "label": "Domain",
+                "format": "text"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.dante.txFlows",
+                "label": "Tx flows",
+                "format": "integer"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.dante.rxFlows",
+                "label": "Rx flows",
+                "format": "integer"
+              },
+              {
+                "type": "control",
+                "propertyId": "danteDeviceName",
+                "label": "Dante device name"
+              },
+              {
+                "type": "control",
+                "propertyId": "danteNetworkMode",
+                "label": "Dante network mode"
+              },
+              {
+                "type": "control",
+                "propertyId": "danteSampleRate",
+                "label": "Sample rate"
+              },
+              {
+                "type": "control",
+                "propertyId": "danteEncoding",
+                "label": "Encoding"
+              },
+              {
+                "type": "control",
+                "propertyId": "danteLatency",
+                "label": "Receive latency"
+              }
+            ]
           }
         ]
       }
@@ -506,6 +750,18 @@
           {
             "type": "control",
             "propertyId": "analogSensitivity"
+          },
+          {
+            "type": "indicator",
+            "bind": "x.shure-adtq.identify",
+            "label": "Identify",
+            "tone": "info",
+            "region": "detail"
+          },
+          {
+            "type": "control",
+            "propertyId": "identifyChannel",
+            "label": "Identify (flash)"
           }
         ],
         "device": [
@@ -593,6 +849,238 @@
           {
             "type": "control",
             "propertyId": "operationalPreset"
+          },
+          {
+            "type": "indicator",
+            "bind": "x.shure-adtq.unit.identify",
+            "label": "Identify",
+            "tone": "info"
+          },
+          {
+            "type": "control",
+            "propertyId": "identify",
+            "label": "Identify (flash)"
+          },
+          {
+            "type": "group",
+            "label": "Control network",
+            "direction": "column",
+            "children": [
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.control.address",
+                "label": "IP address",
+                "format": "text"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.control.subnet",
+                "label": "Subnet mask",
+                "format": "text"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.control.gateway",
+                "label": "Gateway",
+                "format": "text"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.control.mac",
+                "label": "MAC",
+                "format": "text"
+              },
+              {
+                "type": "control",
+                "propertyId": "ipMode",
+                "label": "IP mode"
+              },
+              {
+                "type": "control",
+                "propertyId": "staticIpAddress",
+                "label": "Static IP address"
+              },
+              {
+                "type": "control",
+                "propertyId": "staticSubnetMask",
+                "label": "Static subnet mask"
+              },
+              {
+                "type": "control",
+                "propertyId": "staticGateway",
+                "label": "Static gateway"
+              }
+            ]
+          },
+          {
+            "type": "group",
+            "label": "Dante primary",
+            "direction": "column",
+            "children": [
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.dantePrimary.address",
+                "label": "IP address",
+                "format": "text"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.dantePrimary.subnet",
+                "label": "Subnet mask",
+                "format": "text"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.dantePrimary.gateway",
+                "label": "Gateway",
+                "format": "text"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.dantePrimary.mac",
+                "label": "MAC",
+                "format": "text"
+              },
+              {
+                "type": "control",
+                "propertyId": "dantePrimaryIpMode",
+                "label": "IP mode"
+              },
+              {
+                "type": "control",
+                "propertyId": "dantePrimaryStaticIpAddress",
+                "label": "Static IP address"
+              },
+              {
+                "type": "control",
+                "propertyId": "dantePrimaryStaticSubnetMask",
+                "label": "Static subnet mask"
+              },
+              {
+                "type": "control",
+                "propertyId": "dantePrimaryStaticGateway",
+                "label": "Static gateway"
+              }
+            ]
+          },
+          {
+            "type": "group",
+            "label": "Dante secondary",
+            "direction": "column",
+            "children": [
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.danteSecondary.address",
+                "label": "IP address",
+                "format": "text"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.danteSecondary.subnet",
+                "label": "Subnet mask",
+                "format": "text"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.danteSecondary.gateway",
+                "label": "Gateway",
+                "format": "text"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.danteSecondary.mac",
+                "label": "MAC",
+                "format": "text"
+              },
+              {
+                "type": "control",
+                "propertyId": "danteSecondaryIpMode",
+                "label": "IP mode"
+              },
+              {
+                "type": "control",
+                "propertyId": "danteSecondaryStaticIpAddress",
+                "label": "Static IP address"
+              },
+              {
+                "type": "control",
+                "propertyId": "danteSecondaryStaticSubnetMask",
+                "label": "Static subnet mask"
+              },
+              {
+                "type": "control",
+                "propertyId": "danteSecondaryStaticGateway",
+                "label": "Static gateway"
+              }
+            ]
+          },
+          {
+            "type": "group",
+            "label": "Dante",
+            "direction": "column",
+            "children": [
+              {
+                "type": "indicator",
+                "bind": "x.shure-adtq.network.dante.clockMaster",
+                "label": "Clock leader",
+                "tone": "info"
+              },
+              {
+                "type": "indicator",
+                "bind": "x.shure-adtq.network.dante.nameConflict",
+                "label": "Name conflict",
+                "tone": "warning"
+              },
+              {
+                "type": "indicator",
+                "bind": "x.shure-adtq.network.dante.locked",
+                "label": "Device lock",
+                "tone": "info"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.dante.domain",
+                "label": "Domain",
+                "format": "text"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.dante.txFlows",
+                "label": "Tx flows",
+                "format": "integer"
+              },
+              {
+                "type": "value",
+                "bind": "x.shure-adtq.network.dante.rxFlows",
+                "label": "Rx flows",
+                "format": "integer"
+              },
+              {
+                "type": "control",
+                "propertyId": "danteDeviceName",
+                "label": "Dante device name"
+              },
+              {
+                "type": "control",
+                "propertyId": "danteNetworkMode",
+                "label": "Dante network mode"
+              },
+              {
+                "type": "control",
+                "propertyId": "danteSampleRate",
+                "label": "Sample rate"
+              },
+              {
+                "type": "control",
+                "propertyId": "danteEncoding",
+                "label": "Encoding"
+              },
+              {
+                "type": "control",
+                "propertyId": "danteLatency",
+                "label": "Receive latency"
+              }
+            ]
           }
         ]
       }
@@ -627,11 +1115,11 @@
       "type": "number",
       "label": "Refresh interval",
       "unit": "ms",
-      "default": 2000,
+      "default": 5000,
       "min": 500,
       "max": 30000,
       "step": 100,
-      "help": "How often every channel's settings are re-read from the unit. Changes the unit pushes itself arrive at once regardless."
+      "help": "How often every channel's settings are re-read from the unit, as a safety net. Changes arrive at once regardless: the unit pushes them."
     },
     {
       "id": "meterIntervalMs",
@@ -642,7 +1130,7 @@
       "min": 50,
       "max": 1000,
       "step": 10,
-      "help": "How often the audio meters are read. Each read costs the unit about 30 ms of replies; 100 ms is a smooth meter with headroom."
+      "help": "How often the audio meters are reported. The unit pushes them itself, so this adds no network traffic. A unit that pushes none is read instead, at this interval but no faster than every 500 ms."
     },
     {
       "id": "simulate",
@@ -693,6 +1181,16 @@
       "key": "x.shure-adtq.input",
       "scope": "channel",
       "op": "merge"
+    },
+    {
+      "key": "x.shure-adtq.identify",
+      "scope": "channel",
+      "op": "merge"
+    },
+    {
+      "key": "x.shure-adtq.network",
+      "scope": "device",
+      "op": "replace"
     }
   ]
 }

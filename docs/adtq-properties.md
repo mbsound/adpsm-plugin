@@ -311,8 +311,25 @@ composite "Channel1,Channel2,Channel3,Channel4"), `0x1000`–`0x1007`, `0x1040`�
 silence) on a mix. The plugin reads the name from `0x0001`, keeps `0x08fb` as `carrierName`, and
 gives a mix its carrier's RF values (`carrier` names the channel); writes of frequency, power and
 mute from a mix go to the carrier. Presets with "2 frequencies" or "4 frequencies" have more than
-one carrier; the rule is the same (a channel that answers `0x0804` is a carrier; one refused belongs
-to the nearest carrier below it) and is tested against the fake only for those.
+one carrier, **each with the full set of mixes**: "4-channel wideband, 2 frequencies" carries 8
+mixes, 4 per carrier, and "…, 4 frequencies" 16 (the unit's own mode identifiers are mixes per
+carrier then RF channels, e.g. 4 and 2 for code 42; its channel table holds 16 on an ADTQ and 8
+on an ADTD, which is why channels up to 16 exist). Mixes are packed onto carriers in order, so
+every mix the plugin shows (1-4 on an ADTQ, 1-2 on an ADTD) is on carrier 1, channel 1, and the
+card, whose channel count is fixed per model, cannot show the rest; a `hidden-mixes` notice says so. Carrier n's RF objects live on
+channel n: the per-carrier struct (`0x0881`–`0x0885`, 4 deep on an ADTQ and 2 on an ADTD) has the
+channel stride, and the vendor software converts a mix to a channel as (mix − 1) ÷ mixes per carrier
+before addressing RF. In "4-channel wideband, 2 frequencies" channel 2 is therefore mix 2's name
+and audio and carrier 2's RF (mixes 5–8); not yet read off a unit in such a preset. The driver takes the preset's
+channel when the unit answers `0x0804` there, and with a preset it has no name for falls back to
+the nearest answering channel below; both are tested against the fake. The 4-channel guard band
+applies to every 4-channel wideband preset, however many frequencies.
+
+**Name writes in every preset.** The unit's device description marks the channel name at
+`0x0001` get and set on every channel, with no condition on the preset, a 31-byte maximum and
+printable ASCII without `{`, `|` or `}`; `0x08fb` is get-only. The vendor software caps the name
+at 8 characters and writes it to the mix's own channel in every preset. Proven on hardware in
+narrowband only.
 
 The capture also lists what the vendor software subscribes to and reads at connect, including addresses
 outside every sweep so far: device classes `0x0120`, `0x0130`, `0x0140`, `0x01de`; channel objects
@@ -356,3 +373,42 @@ A detour worth recording: an earlier capture labelled "encryption on" held a SET
 `0x017a` = `01`, which is this input selection, so for a while `0x017a` was mistaken for an
 encryption trigger. The vendor software sends `0x01d8` = `00` on a channel whenever its panel is opened
 (peak-hold reset or similar); it is not a setting.
+
+## Identify and the network side
+
+From the unit's device description, the same on an ADTQ and an ADTD. **None of these has been
+read or written on a unit yet**; the fake models what the description says, and each needs one
+bench pass (`npm run adtq -- network <ip>`, `identify <ip> on`) before it is called confirmed.
+Every one of them is pushed as an EVENT when it changes, so the block is read at open and then
+only once a minute.
+
+| Address | Type | Meaning | Write |
+|---|---|---|---|
+| `0x01000021` | bool | the unit's identify flash | yes (`identify`) |
+| `0x0025` per channel | bool | one channel's identify flash | yes (`identifyChannel`) |
+| `0x01010100` | 6 bytes | control port MAC | no |
+| `0x01010101` | u8 | control port IP mode: `0` DHCP, `1` Static | yes (`ipMode`) |
+| `0x01010102`–`04` | u32 each | current address, subnet mask, gateway | no |
+| `0x01010105`–`07` | u32 each | static address, subnet mask, gateway | yes (`staticIpAddress`, `staticSubnetMask`, `staticGateway`) |
+| `0x01400400`–`07` | as above | Dante primary port: MAC, mode, current and static settings | mode and static settings |
+| `0x01400500`–`07` | as above | Dante secondary port | mode and static settings |
+| `0x01400112` | string, 31 | Dante device name: letters, digits, hyphens | yes (`danteDeviceName`) |
+| `0x01400303` | u8 | Dante network mode: `1` Switched, `2` Redundant | yes (`danteNetworkMode`) |
+| `0x01400304` | u32 | Dante receive latency in microseconds (1000 by default) | yes (`danteLatency`, in ms: 0.25, 0.5, 1, 2, 5) |
+| `0x01400340` | u32 | Dante sample rate: 48000 or 96000 | yes (`danteSampleRate`) |
+| `0x01400341` | u16 | Dante encoding: 24 or 32 (PCM) | yes (`danteEncoding`) |
+| `0x01400120`, `0310`, `0330`, `0331`, `0361`, `0610` | — | name conflict, clock leader, Tx flows, Rx flows, device lock, Dante domain state | no |
+
+**Address byte order.** The description gives an IP address as a 4-byte number and does not say
+which end comes first. The driver tells it from the control port's own current address
+(`0x01010102`), which must be the address the session is talking to: read forwards or
+backwards, one of them matches. The same order is used for every other address and mask, read
+and written.
+
+**What a network write does.** Changing the control port's mode or static address can move the
+unit to another address. The session then drops, the write has no read-back, and the unit is
+found again by discovery. Whether the unit applies such a change at once or after a restart is
+not known yet. The latency steps are Dante's usual ones; the description gives no list.
+
+**Not exposed:** the per-channel Dante routing (channel labels at `0x4001` and subscriptions at
+`0x4020`, 32 channels on an ADTQ), DNS servers, and the FTP, telnet and CLI service switches.

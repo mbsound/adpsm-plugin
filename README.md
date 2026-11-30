@@ -74,6 +74,10 @@ or listed under **Additional ADTQ addresses** in the plugin's settings. Tick
 | Unit settings | `x.shure-adtq.unit` — model, serial, band, uptime, fan mode, panel lock, power lock | the device-class addresses the Axient Digital receivers use, read-confirmed on an ADTD | fan (`fanMode`), locks (`panelLock`, `powerLock`) |
 | Operational preset | `x.shure-adtq.unit.operationalPreset`, the name as the vendor software lists it | `0x0107000b`, the transmission-mode code, which is what the vendor software writes (a decoded capture, 2026-10-26); the options are the codes the unit's band offers at `0x0107000c`, in menu order | yes (`operationalPreset`) — **the unit reboots to apply it** and every channel is off air for the restart; the session drops and reconnects |
 | Band | `x.shure-adtq.unit.band` | `0x01070003`; a SET is refused (NOT_WRITABLE), and a band change from the panel resets the unit to DHCP and clears the preset | **no** |
+| Identify | `x.shure-adtq.unit.identify` (the unit), `x.shure-adtq.identify` (per channel) | `0x01000021` and channel object `0x0025`, from the unit's device description; **not yet run on a unit** | yes (`identify`, `identifyChannel`) |
+| Control network | `x.shure-adtq.network.control` — mode, address, subnet, gateway, MAC and the static settings | `0x01010100`–`0x01010107`, from the device description; **not yet run on a unit** | yes (`ipMode`, `staticIpAddress`, `staticSubnetMask`, `staticGateway`) — a change can move the unit to another address and drop the session |
+| Dante ports | `x.shure-adtq.network.dantePrimary` / `.danteSecondary`, the same fields | `0x01400400`–`07`, `0x01400500`–`07` | yes (`dantePrimaryIpMode`, `dantePrimaryStaticIpAddress`, … and the `danteSecondary…` set) |
+| Dante settings | `x.shure-adtq.network.dante` — name, network mode, sample rate, encoding, receive latency, clock leader, flows, lock, domain | `0x01400112`, `0x01400303`, `0x01400340`, `0x01400341`, `0x01400304` and status addresses | yes (`danteDeviceName`, `danteNetworkMode`, `danteSampleRate`, `danteEncoding`, `danteLatency`) |
 | RF power table | `x.shure-adtq.unit.rfPower` — "Low (10 mW), Normal (20 mW), High (100 mW)" | `0x01070088`, keyed by the transmission-mode code at `0x0107000b` that the preset selects | no |
 
 RF power is an extension key rather than SoundBase's `txPower` (milliwatts):
@@ -120,9 +124,14 @@ or later. A SoundBase that predates 1.1 ignores them: the meters stay
 `L`/`R` in mono and the RF-on lamp takes a fourth cell.
 
 **Meters.** The card's left/right audio meters are the unit's post-gain
-audio level at `0x0118`/`0x011a`, read every 100 ms by default (the "Meter
-interval" setting, 50 to 1000 ms) on their own timer and
-reported as the contract's `meters` reading. The sides are confirmed (a mono
+audio level at `0x0118`/`0x011a`. The plugin subscribes to them and the unit
+pushes them on its own clock (its meter throttle, 100 ms), so meters cost no
+requests; they are reported as the contract's `meters` reading every "Meter
+interval" (100 ms by default). Only a unit that pushes none is read instead,
+and then no faster than every 500 ms: reading sixteen values ten times a
+second was about 600 packets a second per ADTQ and loaded large networks.
+The subscription is tested against the fake; it has not yet been run against
+a unit. The sides are confirmed (a mono
 channel reads both alike; feeding the right input only drops the left). The
 figures are dB (a 36 dB gain sweep moved them exactly 36 dB); whether the
 reference is full scale has not been checked with a tone. The unit's own
@@ -130,9 +139,12 @@ reference is full scale has not been checked with a tone. The unit's own
 peak-hold dot per side, and shown in the list view as "L dots" / "R dots" out
 of 7.
 Two further dB pairs at `0x0117`/`0x0119` and `0x01d3`/`0x01d4` are identified
-but not exposed: what distinguishes them from the first is not confirmed. The device's band limits are not readable over DMP, so
-the frequency property spans UHF (400–1000 MHz); a value outside the unit's
-band is refused by the unit and the card keeps showing what it actually holds.
+but not exposed: what distinguishes them from the first is not confirmed. The device does not report its band limits over DMP, so
+the plugin carries every band's tunable ranges (`driver/adtq/band-ranges.js`, from the vendor
+software's frequency data): bands have holes (K54 is three separate ranges), and in a wideband
+preset a carrier must stay inside one 6 MHz TV channel and clear of the band edges. A frequency
+the unit's band cannot tune in its current preset is refused with the nearest range that works,
+before anything is sent; the frequency control spans the unit's band.
 
 ## Verification status — read this before trusting it
 

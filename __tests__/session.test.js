@@ -121,11 +121,53 @@ test('the session associates and every mapped property reads back decoded', asyn
     toneLevelDb: -128,
     inputSource: 'Rear Panel',
     analogSensitivity: 'Line (+28 dBV FS)',
+    identify: false,
   });
   assert.equal(all.channels[2].audioMode, 'mono');
   assert.equal(all.channels[3].frequencyMhz, 471.725);
   assert.equal(all.channels[4].txPowerMode, 'Normal');
-  assert.deepEqual(all.device, { encryption: 'Off', model: 'ADTQ', serial: 'VT000000000', name: 'ADTQ', powerLock: false, fanAlwaysOn: false, uptime: '0:07:08', band: 'G57', panelLock: false, opPreset: 1, rfModeCode: 14, rfModeList: [20, 18, 40, 41, 42, 43, 28, 14, 13, 26, 16, 11, 12, 23, 22], rfPowerTable: { 31: 'Low (10 mW), Normal (40 mW), High (126 mW)', 45: 'Low (10 mW), Normal (20 mW), High (100 mW)' } });
+  assert.deepEqual(all.device, { encryption: 'Off', model: 'ADTQ', serial: 'VT000000000', name: 'ADTQ', identify: false, powerLock: false, fanAlwaysOn: false, uptime: '0:07:08', band: 'G57', panelLock: false, opPreset: 1, rfModeCode: 14, rfModeList: [20, 18, 40, 41, 42, 43, 28, 14, 13, 26, 16, 11, 12, 23, 22], rfPowerTable: { 31: 'Low (10 mW), Normal (40 mW), High (126 mW)', 45: 'Low (10 mW), Normal (20 mW), High (100 mW)' } });
+});
+
+test('subscribed meters are pushed by the unit, with no reads asked for', async (t) => {
+  const fake = await startFake(t);
+  const device = await connect(t, fake);
+  const seen = {};
+  device.on('meter', ({ channel, key, value }) => { (seen[channel] ??= {})[key] = value; });
+  assert.equal(device.metersPushed(), false);
+  const before = fake.counters.gets;
+  device.subscribeMeters();
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.equal(fake.counters.subscribes, 16, 'one SUBSCRIBE per meter address, once');
+  assert.equal(fake.counters.gets, before, 'not one GET');
+  assert.equal(device.metersPushed(), true);
+  assert.deepEqual(Object.keys(seen), ['1', '2', '3', '4']);
+  assert.deepEqual(Object.keys(seen[1]).sort(), ['afDb', 'afDots', 'afRDb', 'afRDots']);
+  assert.equal(seen[3].afDb, -255);
+  assert.deepEqual(seen[3].afDots, { bar: 0, peak: 0 });
+});
+
+test('a unit that refuses the meter subscription is counted, and pushes nothing', async (t) => {
+  const fake = await startFake(t);
+  fake.meterEvents = false;
+  const device = await connect(t, fake);
+  device.subscribeMeters();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(device.meterSubs, { asked: 16, rejected: 16 });
+  assert.equal(device.metersPushed(), false);
+});
+
+test('what cannot change during a session is read once, not on every refresh', async (t) => {
+  const fake = await startFake(t);
+  const device = await connect(t, fake);
+  const first = await device.readDevice();
+  const before = fake.counters.gets;
+  const second = await device.readDevice();
+  assert.deepEqual(second, first);
+  // model, serial, band, the preset list and the power table are answered from the first read
+  assert.equal(fake.counters.gets - before, 9);
+  await device.readDevice({ fresh: true });
+  assert.equal(fake.counters.gets - before, 9 + 14);
 });
 
 test('the audio meters read as left/right dB per channel, apart from the settings read', async (t) => {
@@ -161,10 +203,16 @@ test('writes are confirmed by read-back, and a refused write is reported as not 
   assert.equal(fake.frequencyKhz(3), 500100);
   // off-raster is quantised before it is sent
   assert.equal((await device.setFrequencyMhz(3, 500.113)).value, 500.125);
-  // outside the band: the device ignores it and the read-back says so
+  // outside the unit's band (G57 tunes 470.125-607.875 MHz): refused before it is sent
+  assert.deepEqual(device.tunableRangesMhz(), [[470.125, 607.875]]);
+  await assert.rejects(() => device.setFrequencyMhz(3, 610), /cannot be tuned on band G57; the nearest tunable range is 470\.125\.\.607\.875 MHz/);
+  assert.equal(fake.frequencyKhz(3), 500125);
+  // with no band known the write goes out, the unit ignores it, and the read-back says so
+  device.band = null;
   const outside = await device.setFrequencyMhz(3, 700);
   assert.equal(outside.ok, false);
   assert.equal(outside.value, 500.125);
+  device.band = 'G57';
 
   assert.deepEqual(await device.setTxPowerMode(1, 'low'), { ok: true, value: 'Low' });
   assert.deepEqual(await device.setAudioMode(2, 'Stereo'), { ok: true, value: 'stereo' });

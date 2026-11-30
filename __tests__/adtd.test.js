@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AdtqDevice } from '../driver/adtq/device.js';
 import { FakeAdtq } from '../driver/fake/fake-adtq.js';
+import * as P from '../driver/adtq/properties.js';
 import { MODELS, OBJ, chanAddr, channelsFor } from '../driver/adtq/properties.js';
 import { PRODUCT, PRODUCT_ADTD, channelsOfProduct, discoveredDevice, productFor } from '../adapter.js';
 import { DMP } from '../driver/acn/pdu.js';
@@ -133,12 +134,58 @@ test('in a wideband preset a mix keeps its own name and inherits frequency, grou
     assert.equal(channels[ch].txPowerMode, channels[1].txPowerMode);
     assert.deepEqual(channels[ch].groupChannel, channels[1].groupChannel);
   }
-  assert.deepEqual(await device.setOperationalPreset(42), { ok: true, value: 42 }); // "…, 2 frequencies": carriers 1 and 3
+  // "…, 2 frequencies": a second carrier with 4 more mixes, not 2 mixes per carrier; mixes 1-4
+  // all stay on carrier 1, channel 1, and the preset carries 8 mixes
+  assert.deepEqual(await device.setOperationalPreset(42), { ok: true, value: 42 });
   const two = (await device.readChannels()).channels;
-  assert.deepEqual([two[1].carrier, two[2].carrier, two[3].carrier, two[4].carrier], [1, 1, 3, 3]);
-  assert.equal(two[3].carrierName, 'Channel3,Channel4');
-  assert.notEqual(two[3].frequencyMhz, two[1].frequencyMhz);
-  assert.equal(two[4].frequencyMhz, two[3].frequencyMhz);
+  assert.deepEqual([two[1].carrier, two[2].carrier, two[3].carrier, two[4].carrier], [1, 1, 1, 1]);
+  assert.equal(two[1].carrierName, 'Channel1,Channel2,Channel3,Channel4');
+  assert.equal(two[4].frequencyMhz, two[1].frequencyMhz);
+  assert.equal(P.mixesInPreset(42), 8);
+  assert.equal(P.mixesInPreset(28), 16);
+  assert.equal(P.mixesInPreset(33), 4); // an ADTD's "2-channel wideband, 2 frequencies"
+  assert.equal(P.mixesInPreset(14), null);
+});
+
+test('in a two-frequency preset a second carrier answering on channel 2 does not take mix 2', async (t) => {
+  // carrier n is on channel n, so channel 2 answers RF for carrier 2 (mixes 5-8); mix 2 is
+  // still on carrier 1, which the preset says and the unit answers on
+  const fake = await startFake(t, { fctn: 'ADTQ', uacn: 'ADTQ G57 NACLOCK' });
+  const device = await connect(t, fake);
+  await device.setOperationalPreset(42);
+  assert.deepEqual(fake.carriers(), { carriers: [1, 2], perCarrier: 4 });
+  const { channels } = await device.readChannels();
+  assert.equal(channels[2].carrierName, 'Channel1,Channel2,Channel3,Channel4');
+  assert.deepEqual([1, 2, 3, 4].map((ch) => channels[ch].carrier), [1, 1, 1, 1]);
+  assert.equal(channels[2].frequencyMhz, channels[1].frequencyMhz);
+});
+
+test('with a preset the driver has no name for, a mix takes the nearest answering channel below', async (t) => {
+  const fake = await startFake(t, { fctn: 'ADTQ', uacn: 'ADTQ G57 NACLOCK' });
+  const device = await connect(t, fake);
+  await device.setOperationalPreset(42);
+  device.rfModeCode = 99; // unnamed: no mapping from the preset
+  fake.carriers = () => ({ carriers: [1, 3], perCarrier: 2 });
+  const { channels } = await device.readChannels();
+  assert.deepEqual([1, 2, 3, 4].map((ch) => channels[ch].carrier), [1, 1, 3, 3]);
+  assert.equal(channels[4].frequencyMhz, fake.frequencyKhz(3) / 1000);
+});
+
+test('a frequency the band cannot tune in the current preset is refused with the nearest range', async (t) => {
+  const fake = await startFake(t, { fctn: 'ADTQ', uacn: 'ADTQ G57 NACLOCK' });
+  const device = await connect(t, fake);
+  await device.readDevice();
+  // narrowband: the whole band, 470.125-607.875
+  assert.equal(device.untunableReason(476.0), null);
+  // 4-channel wideband: a carrier stays inside a 6 MHz TV channel, 0.4 MHz clear of its edges
+  await device.setOperationalPreset(18);
+  await assert.rejects(() => device.setFrequencyMhz(1, 476.0), /476 MHz cannot be tuned on band G57 in a 4-channel wideband preset; the nearest tunable range is 470\.4\.\.475\.6 MHz/);
+  assert.equal(device.untunableReason(478.0), null);
+  // a band with holes: K54 tunes 606-607.875, 614.125-615.875 and 653.125-662.875 only
+  device.band = 'K54';
+  device.rfModeCode = 3;
+  assert.match(device.untunableReason(630), /nearest tunable range is 614\.125\.\.615\.875 MHz/);
+  assert.equal(device.untunableReason(655), null);
 });
 
 test('an ADTD in a narrowband preset: every channel is its own carrier and channels 3-4 stay empty', async (t) => {

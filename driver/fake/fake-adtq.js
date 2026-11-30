@@ -42,7 +42,9 @@ import {
   sdtPdus,
 } from '../acn/pdu.js';
 import { buildDeviceAdvert, isSrvRqst, SHURE_CID_TAIL } from '../acn/slp.js';
-import { CHANNEL_COUNT, DEV, DEVICE_NAME_MAX, GAIN_MAX_DB, GAIN_MIN_DB, OBJ, PRESET_NAMES, decodeModeList, encodeModeList, encodePowerTable, isWidebandCode, TONE_FREQ_MAX_HZ, TONE_FREQ_MIN_HZ, TONE_LEVELS_DB, TONE_OFF_DB, chanAddr, channelsFor, decodeString, encodeString, splitAddr } from '../adtq/properties.js';
+import { NETWORK_PROPS, NETWORK_PROP_BY_ADDR, decodeNetwork, encodeNetwork, networkValueError } from '../adtq/network.js';
+import {
+  isTunableKhz, mixesInPreset, mixesPerCarrier, CHANNEL_COUNT, DEV, DEVICE_NAME_MAX, GAIN_MAX_DB, GAIN_MIN_DB, OBJ, decodeModeList, encodeModeList, encodePowerTable, TONE_FREQ_MAX_HZ, TONE_FREQ_MIN_HZ, TONE_LEVELS_DB, TONE_OFF_DB, chanAddr, channelsFor, decodeString, encodeString, splitAddr } from '../adtq/properties.js';
 
 const noop = () => {};
 const u8 = (n) => Buffer.from([n & 0xff]);
@@ -83,6 +85,7 @@ export function defaultProperties(channels = CHANNEL_COUNT, model = 'ADTQ') {
   props.set(DEV.SERIAL, encodeString('VT000000000'));
   props.set(DEV.NAME, encodeString(model));
   props.set(DEV.POWER_LOCK, u8(0));
+  props.set(DEV.IDENTIFY, u8(0));
   props.set(DEV.FAN_ALWAYS_ON, u8(0));
   props.set(DEV.UPTIME, encodeString('0:07:08'));
   props.set(DEV.BAND, encodeString('G57'));
@@ -103,6 +106,7 @@ export function defaultProperties(channels = CHANNEL_COUNT, model = 'ADTQ') {
   const afL = [-18, -118, -255, -106];
   const afR = [-21, -118, -255, -105];
   for (let ch = 1; ch <= channels; ch += 1) {
+    set(ch, OBJ.IDENTIFY, u8(0));
     set(ch, OBJ.AF_LEVEL_L, i32(afL[ch - 1]));
     set(ch, OBJ.AF_LEVEL_R, i32(afR[ch - 1]));
     set(ch, OBJ.AF_DOTS_L, u8(dotsFromDb(afL[ch - 1])));
@@ -130,10 +134,36 @@ export function defaultProperties(channels = CHANNEL_COUNT, model = 'ADTQ') {
 }
 
 // the band this fake accepts frequencies in (a G57 unit)
-export const FAKE_BAND_KHZ = [470_000, 616_000];
+const METER_OBJS = new Set([OBJ.AF_LEVEL_L, OBJ.AF_LEVEL_R, OBJ.AF_DOTS_L, OBJ.AF_DOTS_R]);
+
+export const FAKE_BAND = 'G57';
+
+/** The network side as a unit on DHCP would read it; the control port's address is the fake's own. */
+function networkDefaults(host, littleEndian) {
+  const order = { littleEndian };
+  const values = {
+    controlMac: '00:0e:dd:00:00:01', controlMode: 'DHCP', controlAddress: host, controlSubnet: '255.252.0.0', controlGateway: '0.0.0.0',
+    controlStaticAddress: '192.168.1.100', controlStaticSubnet: '255.255.255.0', controlStaticGateway: '0.0.0.0',
+    dantePrimaryMac: '00:0e:dd:00:00:02', dantePrimaryMode: 'DHCP', dantePrimaryAddress: '169.254.10.2', dantePrimarySubnet: '255.255.0.0', dantePrimaryGateway: '0.0.0.0',
+    dantePrimaryStaticAddress: '0.0.0.0', dantePrimaryStaticSubnet: '255.255.255.0', dantePrimaryStaticGateway: '0.0.0.0',
+    danteSecondaryMac: '00:0e:dd:00:00:03', danteSecondaryMode: 'DHCP', danteSecondaryAddress: '172.31.10.2', danteSecondarySubnet: '255.255.0.0', danteSecondaryGateway: '0.0.0.0',
+    danteSecondaryStaticAddress: '0.0.0.0', danteSecondaryStaticSubnet: '255.255.255.0', danteSecondaryStaticGateway: '0.0.0.0',
+    danteName: 'ADTQ-000001', danteNameConflict: false, danteNetworkMode: 'Redundant', danteLatencyMs: 1, danteClockMaster: false,
+    danteTxFlows: 0, danteRxFlows: 0, danteSampleRate: 48000, danteEncoding: 'PCM 24', danteLocked: false, danteDomain: 'None',
+  };
+  const out = new Map();
+  for (const prop of NETWORK_PROPS) {
+    const v = values[prop.key];
+    if (prop.kind === 'mac') out.set(prop.addr, Buffer.from(v.split(':').map((h) => parseInt(h, 16))));
+    else if (prop.kind === 'bool' || prop.kind === 'u8') out.set(prop.addr, u8(Number(v)));
+    else if (prop.kind === 'mask' && v === '0.0.0.0') out.set(prop.addr, Buffer.alloc(4));
+    else out.set(prop.addr, encodeNetwork(prop.kind === 'mask' ? { ...prop, kind: 'ip' } : prop, v, order));
+  }
+  return out;
+}
 
 export class FakeAdtq extends EventEmitter {
-  constructor({ cid = FAKE_CID, fctn = 'ADTQ', uacn = 'ADTQ G57 NACLOCK', host = '127.0.0.1', log = noop } = {}) {
+  constructor({ cid = FAKE_CID, fctn = 'ADTQ', uacn = 'ADTQ G57 NACLOCK', host = '127.0.0.1', ipLittleEndian = false, log = noop } = {}) {
     super();
     this.cid = Buffer.from(cid);
     this.fctn = fctn;
@@ -143,6 +173,9 @@ export class FakeAdtq extends EventEmitter {
     // an ADTD fake has two channels; reads of the others get the GET_FAIL a real ADTD gives
     this.channels = channelsFor(fctn);
     this.props = defaultProperties(this.channels, fctn);
+    // which end of a 4-byte IP address comes first on the wire; not yet seen on a unit
+    this.ipLittleEndian = ipLittleEndian;
+    for (const [addr, value] of networkDefaults(host, ipLittleEndian)) this.props.set(addr, value);
     this.slpSock = null;
     this.ctlSock = null;
     this.slpPort = 0;
@@ -155,6 +188,9 @@ export class FakeAdtq extends EventEmitter {
     this.random = Math.random; // the loss draw; a test seeds it to lose the same datagrams every run
     this.answerSlp = true;
     this.programme = true; // CH1's meters move like music is playing
+    this.meterEvents = true; // push subscribed meters every `meterThrottleMs`, as the unit does; false: reject the subscription
+    this.meterThrottleMs = 100;
+    this.meterTimer = null;
     this.counters = { joins: 0, gets: 0, sets: 0, events: 0 };
   }
 
@@ -180,7 +216,21 @@ export class FakeAdtq extends EventEmitter {
     return { slpPort: this.slpPort, controlPort: this.controlPort };
   }
 
+  /** One meter pass: every subscribed meter address, to the session that subscribed. */
+  pushMeters() {
+    if (this.silent) return;
+    for (const s of this.sessions.values()) {
+      for (const addr of s.meterSubs ?? []) {
+        const value = this.get(addr);
+        // meter events are unreliable on the unit: nothing to acknowledge, a lost one is not resent
+        if (value) this.sendDmp(s, dmpPdu(DMP.EVENT, addr, value), { reliable: false });
+      }
+    }
+  }
+
   async stop() {
+    if (this.meterTimer) clearInterval(this.meterTimer);
+    this.meterTimer = null;
     for (const s of [this.slpSock, this.ctlSock]) {
       try {
         s?.close();
@@ -196,14 +246,15 @@ export class FakeAdtq extends EventEmitter {
   // -- property store ---------------------------------------------------------------------
 
   /** In a wideband preset: the carrier channels, as the unit lays them out (one per frequency). */
+  // Mixes are packed onto carriers in order, 4 (or 2) to a carrier whatever the number of
+  // frequencies, and carrier n's RF objects are on channel n: in "4-channel wideband, 2
+  // frequencies" channel 2 is both mix 2 and carrier 2 (mixes 5-8, beyond the channels modelled).
   carriers() {
     const code = this.props.get(DEV.RF_MODE_CODE)?.[0];
-    if (!isWidebandCode(code)) return null;
-    const name = PRESET_NAMES[code] ?? '';
-    const perCarrier = /4 frequencies/.test(name) ? 1 : /2 frequencies/.test(name) ? this.channels / 2 : this.channels;
-    const out = [];
-    for (let ch = 1; ch <= this.channels; ch += perCarrier) out.push(ch);
-    return { carriers: out, perCarrier };
+    const perCarrier = mixesPerCarrier(code);
+    if (perCarrier <= 1) return null;
+    const count = Math.min(this.channels, Math.max(1, (mixesInPreset(code) ?? perCarrier) / perCarrier));
+    return { carriers: Array.from({ length: count }, (_, i) => i + 1), perCarrier };
   }
 
   get(addr) {
@@ -214,7 +265,8 @@ export class FakeAdtq extends EventEmitter {
       if (RF_OBJS.has(sp.obj) && !w.carriers.includes(sp.channel)) return null;
       if (sp.obj === OBJ.CHAN_NAME && w.carriers.includes(sp.channel)) {
         const names = [];
-        for (let ch = sp.channel; ch < sp.channel + w.perCarrier; ch += 1) names.push(decodeString(this.props.get(chanAddr(ch, OBJ.CHAN_NAME_ALT))));
+        const first = (sp.channel - 1) * w.perCarrier + 1;
+        for (let ch = first; ch < first + w.perCarrier; ch += 1) names.push(ch <= this.channels ? decodeString(this.props.get(chanAddr(ch, OBJ.CHAN_NAME_ALT))) : `Channel${ch}`);
         return encodeString(names.join(','));
       }
     }
@@ -290,6 +342,10 @@ export class FakeAdtq extends EventEmitter {
         this.props.set(addr, Buffer.from(value));
         return true;
       }
+      case OBJ.IDENTIFY:
+        if (value.length !== 1 || value[0] > 1) return false;
+        this.props.set(addr, Buffer.from(value));
+        return true;
       case OBJ.RF_MUTE:
         if (value.length !== 1 || value[0] > 1) return false;
         this.props.set(addr, Buffer.from(value));
@@ -298,7 +354,8 @@ export class FakeAdtq extends EventEmitter {
       case OBJ.FREQ_KHZ: {
         if (value.length !== 4) return false;
         const khz = value.readUInt32BE(0);
-        if (khz < FAKE_BAND_KHZ[0] || khz > FAKE_BAND_KHZ[1] || khz % 25) return false;
+        const band = decodeString(this.props.get(DEV.BAND)) ?? FAKE_BAND;
+        if (!isTunableKhz(band, mixesPerCarrier(this.props.get(DEV.RF_MODE_CODE)?.[0]), khz)) return false;
         this.props.set(addr, Buffer.from(value));
         return true;
       }
@@ -345,6 +402,15 @@ export class FakeAdtq extends EventEmitter {
 
   /** The unit's own settings: the Device ID, the locks and the fan mode take a write; the rest are fixed. */
   #applyDeviceSet(addr, value) {
+    const net = NETWORK_PROP_BY_ADDR.get(addr);
+    if (net) {
+      // the description's limits: read-only properties refuse, a value outside its list is ignored
+      if (!net.id) return { fail: 0x04 };
+      const decoded = decodeNetwork(net, value, { littleEndian: this.ipLittleEndian });
+      if (decoded === null || networkValueError(net, decoded)) return false;
+      this.props.set(addr, Buffer.from(value));
+      return true;
+    }
     switch (addr) {
       case DEV.NAME: {
         const s = decodeString(value);
@@ -361,6 +427,7 @@ export class FakeAdtq extends EventEmitter {
         this.props.set(DEV.OP_PRESET, u8(value[0] === 31 ? 3 : value[0] === 45 ? 5 : 0));
         return true;
       }
+      case DEV.IDENTIFY:
       case DEV.POWER_LOCK:
       case DEV.PANEL_LOCK:
       case DEV.FAN_ALWAYS_ON:
@@ -499,6 +566,20 @@ export class FakeAdtq extends EventEmitter {
       const current = this.get(addr);
       if (current) this.sendDmp(s, dmpPdu(DMP.GET_REPLY, addr, current));
       else this.sendDmp(s, dmpPdu(DMP.GET_FAIL, addr, u8(0x02)));
+    } else if (vector === DMP.SUBSCRIBE) {
+      this.counters.subscribes = (this.counters.subscribes ?? 0) + 1;
+      const sp = splitAddr(addr);
+      const isMeter = sp && sp.channel <= this.channels && METER_OBJS.has(sp.obj);
+      if (!this.meterEvents || !isMeter) {
+        this.sendDmp(s, dmpPdu(DMP.SUB_REJECT, addr, u8(10)));
+        return;
+      }
+      (s.meterSubs ??= new Set()).add(addr);
+      this.sendDmp(s, dmpPdu(DMP.SUB_ACCEPT, addr));
+      if (!this.meterTimer) {
+        this.meterTimer = setInterval(() => this.pushMeters(), this.meterThrottleMs);
+        this.meterTimer.unref?.();
+      }
     } else if (vector === DMP.SET) {
       this.counters.sets += 1;
       this.emit('set', { addr, value });
@@ -534,10 +615,11 @@ export class FakeAdtq extends EventEmitter {
     this.send(s, buildWrapper(this.cid, s.devChan, tot, s.relSeq, s.relSeq, blocks, false, TRAILER_PLAIN));
   }
 
-  sendDmp(s, pdu) {
+  sendDmp(s, pdu, { reliable = true } = {}) {
     const cb = encryptDmp(s.key, s.txNonce, s.txPos, pdu);
     s.txPos += pdu.length;
     const block = Buffer.concat([cb, authTag(s.key, cb)]);
-    this.sendReliable(s, [clientBlock(1, PROTO_DMP, s.peerChan, block)]);
+    if (reliable) this.sendReliable(s, [clientBlock(1, PROTO_DMP, s.peerChan, block)]);
+    else this.sendUnreliable(s, [clientBlock(1, PROTO_DMP, s.peerChan, block)]);
   }
 }

@@ -121,7 +121,8 @@ DMP PDUs inside a block: `[70|len] [vector] [02] [address BE32] [value…]`.
 | 1 | GET |
 | 2 | SET (the unit echoes it) |
 | 3 | GET_REPLY |
-| 4 | EVENT — the unit pushes a changed value (after a SET, and when the panel or the vendor software changes something) |
+| 4 | EVENT — the unit pushes a changed value (after a SET, and when the panel or the vendor software changes something); a subscribed meter arrives as an EVENT every meter-throttle period, in an unreliable wrapper |
+| 7 | SUBSCRIBE — `70 08 07 02 <addr>`; the plugin sends one per audio-meter address at connect. Answered with 12 (accepted) or 13 (rejected, with a reason byte) |
 | 9 | GET_FAIL, reason `02` — the address does not exist |
 | 10 | SET_FAIL |
 
