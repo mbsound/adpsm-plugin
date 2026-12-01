@@ -1,4 +1,4 @@
-# Shure ADTQ — SoundBase plugin
+# Shure ADPSM (ADTQ and ADTD) — SoundBase plugin
 
 Puts a Shure **ADTQ** four-channel Axient Digital PSM transmitter into
 SoundBase's device monitoring, over the network: every channel's name,

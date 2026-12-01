@@ -1,7 +1,7 @@
 {
   "name": "soundbase-plugin-shure-adtq",
   "version": "0.4.2",
-  "description": "SoundBase plugin for the Shure ADTQ four-channel IEM transmitter: RF mute, frequency, transmit power and audio mode over the network.",
+  "description": "SoundBase plugin for the Shure Axient Digital PSM transmitters (ADTQ, ADTD): monitoring, RF and audio settings, network settings and alerts over the network.",
   "license": "BUSL-1.1",
   "type": "module",
   "main": "main.js",
