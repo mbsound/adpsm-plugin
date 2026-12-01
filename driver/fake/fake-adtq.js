@@ -558,8 +558,9 @@ export class FakeAdtq extends EventEmitter {
       address: rinfo.address,
       port: rinfo.port,
       devChan,
-      totalSeq: (devChan + 1) & 0xffff,
-      relSeq: devChan & 0xffff,
+      totalSeq: devChan + 1,
+      relSeq: devChan,
+      peerTotal: null,
       firstRelSeq: null,
       firstRel: true,
       key: sessionKey(peerCid, this.cid, join.chan, devChan),
@@ -590,8 +591,21 @@ export class FakeAdtq extends EventEmitter {
     const s = this.sessions.get(peerId);
     const w = parseWrapper(data);
     if (!s || !w) return;
+    // The counters are 32-bit and only ever go up. A wrapper whose total sequence is not newer
+    // than the last one, or a reliable one whose sequence is not newer, is from the past and is
+    // dropped: what the unit does when a controller wraps its counters at 16 bits.
+    const newer = (a, b) => ((a - b) >>> 0) - 1 < 0x7fffffff;
+    if (s.peerTotal !== null && !newer(w.total, s.peerTotal)) {
+      this.counters.stale = (this.counters.stale ?? 0) + 1;
+      return;
+    }
+    s.peerTotal = w.total;
     if (reliable) {
-      s.peerRel = w.rel & 0xffff;
+      if (!newer(w.rel, s.peerRel) && w.rel !== s.peerRel) {
+        this.counters.stale = (this.counters.stale ?? 0) + 1;
+        return;
+      }
+      s.peerRel = w.rel >>> 0;
       this.sendUnreliable(s, [clientBlock(1, PROTO_SDT, s.peerChan, mgmtAck(s.peerRel))]);
     }
     for (const { proto, payload } of w.blocks) {
@@ -658,8 +672,8 @@ export class FakeAdtq extends EventEmitter {
 
   sendReliable(s, blocks) {
     const tot = s.totalSeq;
-    s.totalSeq = (s.totalSeq + 1) & 0xffff;
-    s.relSeq = (s.relSeq + 1) & 0xffff;
+    s.totalSeq = (s.totalSeq + 1) >>> 0;
+    s.relSeq = (s.relSeq + 1) >>> 0;
     if (s.firstRelSeq === null) s.firstRelSeq = s.relSeq;
     const trailer = s.firstRel ? TRAILER_FIRST_RELIABLE : TRAILER_PLAIN;
     s.firstRel = false;
@@ -668,7 +682,7 @@ export class FakeAdtq extends EventEmitter {
 
   sendUnreliable(s, blocks) {
     const tot = s.totalSeq;
-    s.totalSeq = (s.totalSeq + 1) & 0xffff;
+    s.totalSeq = (s.totalSeq + 1) >>> 0;
     this.send(s, buildWrapper(this.cid, s.devChan, tot, s.relSeq, s.relSeq, blocks, false, TRAILER_PLAIN));
   }
 

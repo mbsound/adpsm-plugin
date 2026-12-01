@@ -1,6 +1,6 @@
 {
   "name": "soundbase-plugin-shure-adtq",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "SoundBase plugin for the Shure Axient Digital PSM transmitters (ADTQ, ADTD): monitoring, RF and audio settings, network settings and alerts over the network.",
   "license": "BUSL-1.1",
   "type": "module",

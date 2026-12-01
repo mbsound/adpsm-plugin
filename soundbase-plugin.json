@@ -2,7 +2,7 @@
   "manifestVersion": 1,
   "id": "shure-adtq",
   "name": "Shure ADPSM",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "license": "BUSL-1.1",
   "repository": "https://github.com/soundbase-lab/shure-adtq",
   "maintainers": [

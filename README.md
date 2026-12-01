@@ -48,6 +48,13 @@ otherwise indistinguishable from one that worked.
 `SB_ADTQ_HOST=192.0.2.10 npm run smoke` adds a unit alongside the simulated
 one and reads it. It changes nothing on it.
 
+### Installing
+
+Install the packaged release: `shure-adtq-<version>.zip` from the repository's
+**Releases** page. GitHub's "Code → Download ZIP" is the source tree without
+its dependencies; a plugin installed from it cannot start, and SoundBase reports
+that it gave up after five restart attempts.
+
 ### In SoundBase
 
 Put the folder where SoundBase looks for plugins, or point `SB_PLUGIN_DIRS` at

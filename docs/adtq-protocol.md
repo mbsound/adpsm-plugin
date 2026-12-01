@@ -61,7 +61,9 @@ cumulative ack (`70 07 0e 0000<seq>`) on every reliable wrapper the unit
 sends and every 1.4 s when idle, and re-sends the SLP advert every 4 s. A
 session that stops doing either goes stale.
 
-**Sequence lockstep.** Total and reliable sequence counters start at our
+**Sequence lockstep.** The total and reliable sequence counters are 32-bit and
+only ever go up; a counter wrapped at 16 bits looks to the unit like a packet
+from the past and it stops answering. Both start at our
 channel: the first reliable wrapper is chan+1, which is what a JOIN base of
 chan tells the unit to expect. The first reliable wrapper's trailer is
 `ffff 0000 0000`, every later one `ffff ffff 0000`; oldest-available stays

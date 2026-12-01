@@ -128,6 +128,23 @@ test('the session associates and every mapped property reads back decoded', asyn
   assert.deepEqual(all.device, { encryption: 'Off', model: 'ADTQ', serial: 'VT000000000', name: 'ADTQ', identify: false, powerLock: false, fanAlwaysOn: false, uptime: '0:07:08', band: 'G57', panelLock: false, opPreset: 1, rfModeCode: 14, rfModeList: [20, 18, 40, 41, 42, 43, 28, 14, 13, 26, 16, 11, 12, 23, 22], rfPowerTable: { 31: 'Low (10 mW), Normal (40 mW), High (126 mW)', 45: 'Low (10 mW), Normal (20 mW), High (100 mW)' } });
 });
 
+test('a session outlives its sequence counters passing 0xffff', async (t) => {
+  // The counters are 32-bit on the wire. A session whose channel is near the top of the 16-bit
+  // range reaches 0xffff within a few packets; it has to carry on to 0x10000, not wrap to 0.
+  const fake = await startFake(t);
+  const device = await connect(t, fake, { session: { ...FAST, channel: 0xfff0 } });
+  assert.equal(device.session.relSeq > 0xfff0 && device.session.relSeq < 0xffff, true, 'not there yet');
+  for (let pass = 0; pass < 3; pass += 1) {
+    const all = await device.readAll();
+    assert.equal(all.unanswered, 0, `pass ${pass + 1}: every read answered`);
+  }
+  assert.ok(device.session.relSeq > 0x10000, `reliable sequence ran on to 0x${device.session.relSeq.toString(16)}`);
+  assert.ok(device.session.totalSeq > 0x10000, `total sequence ran on to 0x${device.session.totalSeq.toString(16)}`);
+  assert.equal(fake.counters.stale ?? 0, 0, 'the unit saw no packet from the past');
+  // and a write still lands on the far side
+  assert.deepEqual(await device.setMute(2, true), { ok: true, value: true });
+});
+
 test('subscribed meters are pushed by the unit, with no reads asked for', async (t) => {
   const fake = await startFake(t);
   const device = await connect(t, fake);

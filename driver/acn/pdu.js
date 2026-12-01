@@ -208,7 +208,7 @@ export function parseJoin(data) {
     memberCid: Buffer.from(data.subarray(0, 16)),
     mid: data.readUInt16BE(16),
     chan: data.readUInt16BE(18),
-    relSeq: data.readUInt32BE(26) & 0xffff,
+    relSeq: data.readUInt32BE(26),
   };
 }
 
@@ -305,7 +305,7 @@ export function parseMgmt(payload) {
   if (payload.length < 3 || payload[0] !== 0x70) return null;
   const vec = payload[2];
   if (vec === MGMT.ACK && payload.length >= 7)
-    return { vec, seq: payload.readUInt16BE(payload.length - 2) };
+    return { vec, seq: payload.readUInt32BE(payload.length - 4) };
   if ((vec === MGMT.DECLARE || vec === MGMT.ASSOCIATE || vec === MGMT.DISASSOCIATE) && payload.length >= 7)
     return { vec, proto: payload.readUInt32BE(3) };
   return { vec };

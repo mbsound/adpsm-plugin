@@ -109,13 +109,15 @@ export class AcnSession extends EventEmitter {
     this.log = log;
 
     this.cid = generateCid();
-    // a high random channel each session
-    this.ourChan = 0x8000 | (randomBytes(1)[0] << 4);
+    // a high random channel each session (`channel` fixes it, for tests)
+    this.ourChan = Number.isInteger(options.channel) ? options.channel & 0xffff : 0x8000 | (randomBytes(1)[0] << 4);
     this.devChan = null;
 
-    // SDT reliable transport counters (reliable base == chan)
-    this.totalSeq = (this.ourChan + 1) & 0xffff;
-    this.relSeq = this.ourChan & 0xffff;
+    // SDT transport counters (reliable base == chan). They are 32-bit on the wire and run on
+    // past 0xffff: a counter that wraps back to 0 there looks to the unit like a packet from
+    // the distant past, and it stops answering.
+    this.totalSeq = this.ourChan + 1;
+    this.relSeq = this.ourChan;
     this.firstRelSeq = null;
     this.firstRel = true;
     this.unacked = new Map(); // our rel seq -> blocks, for NAK retransmit
@@ -315,8 +317,8 @@ export class AcnSession extends EventEmitter {
 
   sendReliable(blocks) {
     const tot = this.totalSeq;
-    this.totalSeq = (this.totalSeq + 1) & 0xffff;
-    this.relSeq = (this.relSeq + 1) & 0xffff;
+    this.totalSeq = (this.totalSeq + 1) >>> 0;
+    this.relSeq = (this.relSeq + 1) >>> 0;
     if (this.firstRelSeq === null) this.firstRelSeq = this.relSeq;
     const trailer = this.firstRel ? TRAILER_FIRST_RELIABLE : TRAILER_PLAIN;
     this.firstRel = false;
@@ -329,7 +331,7 @@ export class AcnSession extends EventEmitter {
 
   sendUnreliable(blocks) {
     const tot = this.totalSeq;
-    this.totalSeq = (this.totalSeq + 1) & 0xffff;
+    this.totalSeq = (this.totalSeq + 1) >>> 0;
     const pkt = buildWrapper(this.cid, this.ourChan, tot, this.relSeq, this.relSeq, blocks, false, TRAILER_PLAIN);
     this.sock?.send(pkt, this.port, this.host, noop);
   }
@@ -392,7 +394,7 @@ export class AcnSession extends EventEmitter {
         const w = parseWrapper(vdata);
         if (!w) return;
         if (vec === SDT_VEC.REL_WRAP) {
-          this.devRel = w.rel & 0xffff;
+          this.devRel = w.rel >>> 0;
           this.scanAssoc(w.blocks);
           // reactive cumulative ack on every device reliable wrapper keeps
           // the device's send window drained
@@ -416,15 +418,15 @@ export class AcnSession extends EventEmitter {
       }
       case SDT_VEC.NAK: {
         this.stats.naks += 1;
-        const missed = vdata.length >= 24 ? vdata.readUInt16BE(22) : null;
+        const missed = vdata.length >= 24 ? vdata.readUInt32BE(20) : null;
         this.log('debug', `NAK missed=0x${(missed ?? 0).toString(16)}`);
         if (missed === null) return;
         const seqs = [...this.unacked.keys()]
-          .filter((q) => ((q - missed) & 0xffff) < 0x8000)
-          .sort((a, b) => ((a - missed) & 0xffff) - ((b - missed) & 0xffff));
+          .filter((q) => ((q - missed) >>> 0) < 0x80000000)
+          .sort((a, b) => ((a - missed) >>> 0) - ((b - missed) >>> 0));
         for (const sq of seqs) {
           const tot = this.totalSeq;
-          this.totalSeq = (this.totalSeq + 1) & 0xffff;
+          this.totalSeq = (this.totalSeq + 1) >>> 0;
           const oldest = this.firstRelSeq ?? sq;
           this.sock?.send(
             buildWrapper(this.cid, this.ourChan, tot, sq, oldest, this.unacked.get(sq), true),
@@ -469,7 +471,7 @@ export class AcnSession extends EventEmitter {
 
   onOurAck(ackSeq) {
     for (const q of [...this.unacked.keys()]) {
-      if (((q - ackSeq) & 0xffff) === 0 || ((ackSeq - q) & 0xffff) < 0x8000) this.unacked.delete(q);
+      if (((ackSeq - q) >>> 0) < 0x80000000) this.unacked.delete(q);
     }
   }
 
