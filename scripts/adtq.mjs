@@ -8,6 +8,7 @@
 //   npm run adtq -- status  <ip>
 //   npm run adtq -- watch   <ip>                 # print every change the unit pushes
 //   npm run adtq -- meters  <ip>                 # subscribe to the audio meters and count what the unit pushes
+//   npm run adtq -- packs   <ip>                 # linked packs per channel, and each online pack's battery
 //   npm run adtq -- identify <ip> on|off [ch]    # flash the unit, or one channel
 //   npm run adtq -- network <ip>                 # the control port, both Dante ports, the Dante settings
 //   npm run adtq -- network <ip> <property> <value>
@@ -26,6 +27,7 @@ import { createInterface } from 'node:readline';
 import { AdtqDevice } from '../driver/adtq/device.js';
 import { ANALOG_SENSITIVITIES, INPUT_SOURCES, channelList, presetCode, presetMenu, presetName } from '../driver/adtq/properties.js';
 import { NETWORK_PROP_BY_ID, networkState } from '../driver/adtq/network.js';
+import { PackMonitor } from '../driver/adtq/packs.js';
 import { SLP_PORT, slpDiscover } from '../driver/acn/slp.js';
 import { isIpv4, parseAddressList } from '../driver/netutil.js';
 
@@ -51,6 +53,7 @@ const usage = () => {
   out('       encryption <ip> on|off                          # device-wide; every receiver re-syncs');
   out('       band <ip> <K54>                                 # EXPERIMENT: a band change resets the unit to DHCP and clears the preset');
   out('       meters <ip>                                     # subscribe to the audio meters and count what the unit pushes');
+  out('       packs <ip>                                      # linked packs per channel, and each online pack\'s battery');
   out('       identify <ip> on|off [ch]                       # flash the unit, or one channel');
   out('       network <ip> | network <ip> <property> <value>  # read the network settings, or write one');
   out('       adtq.mjs freq <ip> <ch> <MHz> | power <ip> <ch> normal|high|low | mode <ip> <ch> stereo|mono | name <ip> <ch> <name>');
@@ -167,6 +170,35 @@ try {
         out(`  meter events:  ${events} in 10 s (${(events / 10).toFixed(1)} a second)`);
         for (const [k, v] of Object.entries(perKey).sort()) out(`    ${k} = ${JSON.stringify(v)}`);
         out(events ? '  PUSHED: the plugin will not poll this unit for meters' : '  NOT PUSHED: the plugin will read meters every 500 ms');
+      });
+      break;
+    case 'packs':
+      // the bench check for pack batteries: list the packs linked to each channel, look for each
+      // online one in SLP by its ID, and try to read its battery from it
+      await withUnit(args[1], async (unit) => {
+        const want = { packBattery: true, packOffline: true, unitFault: true, externalPower: true, audioOverload: true };
+        const { sources } = await unit.readAlertSources(want, { scanLinks: true });
+        const faults = Object.entries(sources.faults).filter(([, v]) => v).map(([k]) => k);
+        out(`fault flags: ${faults.length ? faults.join(', ') : 'none set'}   external DC status: ${sources.extDc ?? '—'}`);
+        const links = [];
+        for (const [ch, c] of Object.entries(sources.channels)) {
+          out(`ch${ch}: ${c.links.length ? '' : 'no linked packs'}`);
+          for (const l of c.links) {
+            out(`  slot ${l.slot}  ${JSON.stringify(l.name)}  ${l.online === null ? 'status not read' : l.online ? 'ONLINE' : 'offline'}  id ${l.cid}`);
+            if (l.online) links.push({ cid: l.cid, name: l.name });
+          }
+        }
+        if (!links.length) return out('no linked pack is online; nothing to read a battery from');
+        out('\nasking SLP who is on the network…');
+        const heard = await slpDiscover({ port: slpPort, timeoutMs: 3000, log });
+        for (const r of heard) out(`  ${r.fctn ?? '?'} "${r.uacn ?? '?'}" at ${r.ip}:${r.port}  id ${r.cid?.toString('hex') ?? '—'}`);
+        const monitor = new PackMonitor({ find: async (cid) => heard.find((r) => r.cid?.toString('hex') === cid) ?? null, session: { slpPort }, log });
+        await monitor.sync(links);
+        for (const l of links) {
+          const b = monitor.batteries().get(l.cid);
+          out(b ? `  ✓ ${JSON.stringify(l.name)}: battery ${JSON.stringify(b)}` : `  ✗ ${JSON.stringify(l.name)}: battery not read (${monitor.status(l.cid)})`);
+        }
+        await monitor.close();
       });
       break;
     case 'identify': {

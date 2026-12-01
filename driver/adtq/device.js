@@ -7,6 +7,7 @@ import * as P from './properties.js';
 import { AcnSession } from '../acn/session.js';
 import { onLocalSubnet } from '../netutil.js';
 import * as N from './network.js';
+import * as AL from './alerts.js';
 import { DMP, DMP_FAIL_REASON, dmpPdu } from '../acn/pdu.js';
 import { SLP_PORT, describeUacn, slpDiscover } from '../acn/slp.js';
 import {
@@ -116,6 +117,8 @@ export class AdtqDevice extends EventEmitter {
     this.fixedProps = {};
     // the byte order of the unit's 4-byte IP addresses, told from its own address in readNetwork
     this.ipLittleEndian = false;
+    // the occupied link slots per channel, `{ ch: [{ slot, cid }] }`; see readAlertSources
+    this.linkSlots = null;
     this.session = null;
     this.closed = false;
   }
@@ -529,6 +532,81 @@ export class AdtqDevice extends EventEmitter {
       out[prop.key] = value;
     }
     return { network: out, unanswered: unanswered.length, asked: wanted.length };
+  }
+
+  // -- alerts: fault flags, overloads, and the packs linked to each channel ---------------------
+
+  /**
+   * What the alerts are built from (alerts.js), read only for the kinds asked for:
+   * `{ faults, extDc, deviceMuted, channels: { n: { overloadL, overloadR, limiter, freqCompat, links } } }`.
+   * A field is null when the unit gave no value. `links` is `[{ slot, cid, name, online }]` for
+   * the occupied link slots; which slots are occupied is rescanned when `scanLinks` is set and
+   * remembered in between (a pack is linked or unlinked rarely, and that is 8 reads a channel).
+   */
+  async readAlertSources(want = {}, { scanLinks = false } = {}) {
+    const session = this.requireSession();
+    const addrs = [];
+    const wantLinks = want.packBattery || want.packOffline;
+    if (want.unitFault) for (const f of AL.FAULTS) addrs.push(f.addr);
+    if (want.externalPower) addrs.push(AL.ADDR.EXT_DC_STATUS);
+    if (want.rfMuted) addrs.push(AL.ADDR.DEVICE_RF_MUTE);
+    const channels = channelList(this.channels);
+    for (const ch of channels) {
+      if (want.audioOverload) addrs.push(chanAddr(ch, AL.OBJ.OVERLOAD_L), chanAddr(ch, AL.OBJ.OVERLOAD_R));
+      if (want.limiter) addrs.push(chanAddr(ch, AL.OBJ.LIMITER));
+      if (want.frequencyNotCompatible) addrs.push(chanAddr(ch, AL.OBJ.FREQ_COMPAT));
+    }
+    if (wantLinks && (scanLinks || !this.linkSlots)) {
+      const cidAddrs = channels.flatMap((ch) => Array.from({ length: AL.LINK_SLOTS }, (_, s) => chanAddr(ch, AL.OBJ.LINK_CID + s)));
+      const { replies } = await session.getMany(cidAddrs);
+      const slots = {};
+      let answered = false;
+      for (const ch of channels) {
+        slots[ch] = [];
+        for (let s = 0; s < AL.LINK_SLOTS; s += 1) {
+          const reply = replies.get(chanAddr(ch, AL.OBJ.LINK_CID + s));
+          if (reply) answered = true;
+          const cid = reply?.vector === DMP.GET_REPLY ? AL.cidOf(reply.value) : null;
+          if (cid) slots[ch].push({ slot: s, cid });
+        }
+      }
+      // nothing answered at all: keep what was known rather than forget every pack
+      if (answered || !this.linkSlots) this.linkSlots = slots;
+    }
+    if (wantLinks) for (const ch of channels) for (const { slot } of this.linkSlots?.[ch] ?? []) addrs.push(chanAddr(ch, AL.OBJ.LINK_STATUS + slot), chanAddr(ch, AL.OBJ.LINK_NAME + slot));
+    const { replies, unanswered } = addrs.length ? await session.getMany(addrs) : { replies: new Map(), unanswered: [] };
+    const value = (addr) => {
+      const r = replies.get(addr);
+      return r?.vector === DMP.GET_REPLY ? r.value : null;
+    };
+    const bool = (addr) => {
+      const v = value(addr);
+      return v && v.length === 1 ? v[0] === 1 : null;
+    };
+    const byte = (addr, signed = false) => {
+      const v = value(addr);
+      return v && v.length === 1 ? (signed ? v.readInt8(0) : v[0]) : null;
+    };
+    const out = { faults: {}, extDc: byte(AL.ADDR.EXT_DC_STATUS, true), deviceMuted: bool(AL.ADDR.DEVICE_RF_MUTE), channels: {} };
+    for (const f of AL.FAULTS) out.faults[f.key] = bool(f.addr);
+    for (const ch of channels) {
+      const links = [];
+      if (wantLinks) {
+        for (const { slot, cid } of this.linkSlots?.[ch] ?? []) {
+          const status = byte(chanAddr(ch, AL.OBJ.LINK_STATUS + slot));
+          const name = decodeString(value(chanAddr(ch, AL.OBJ.LINK_NAME + slot)) ?? Buffer.alloc(0));
+          links.push({ slot, cid, name: name || null, online: status === null ? null : status === 1 });
+        }
+      }
+      out.channels[ch] = {
+        overloadL: bool(chanAddr(ch, AL.OBJ.OVERLOAD_L)),
+        overloadR: bool(chanAddr(ch, AL.OBJ.OVERLOAD_R)),
+        limiter: bool(chanAddr(ch, AL.OBJ.LIMITER)),
+        freqCompat: byte(chanAddr(ch, AL.OBJ.FREQ_COMPAT)),
+        links,
+      };
+    }
+    return { sources: out, unanswered: unanswered.length, asked: addrs.length };
   }
 
   /**

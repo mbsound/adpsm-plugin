@@ -2,7 +2,7 @@
   "manifestVersion": 1,
   "id": "shure-adtq",
   "name": "Shure ADTQ",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "license": "BUSL-1.1",
   "repository": "https://github.com/soundbase-lab/shure-adtq",
   "maintainers": [
@@ -1131,6 +1131,86 @@
       "max": 1000,
       "step": 10,
       "help": "How often the audio meters are reported. The unit pushes them itself, so this adds no network traffic. A unit that pushes none is read instead, at this interval but no faster than every 500 ms."
+    },
+    {
+      "id": "alertsNote",
+      "type": "static-text",
+      "label": "Alerts",
+      "help": "Conditions the plugin raises as warnings on a unit. Each kind can be switched off here; a change applies the next time a unit is opened."
+    },
+    {
+      "id": "alertPackBattery",
+      "type": "checkbox",
+      "label": "Pack battery low",
+      "default": true,
+      "help": "A pack linked to a transmit channel is at or below the bars set below. The battery is read from the pack over ShowLink, through the transmitter."
+    },
+    {
+      "id": "alertPackBatteryBars",
+      "type": "number",
+      "label": "Pack battery alert at",
+      "unit": "bars",
+      "default": 1,
+      "min": 0,
+      "max": 4,
+      "step": 1,
+      "help": "Raise the pack battery alert at this many bars (of 5) or fewer. 1 is the usual setting."
+    },
+    {
+      "id": "alertPackOffline",
+      "type": "checkbox",
+      "label": "Linked pack offline",
+      "default": true,
+      "help": "A pack linked to a transmit channel is not reachable over ShowLink (off, out of range, or on another ShowLink network)."
+    },
+    {
+      "id": "alertUnitFault",
+      "type": "checkbox",
+      "label": "Transmitter faults",
+      "default": true,
+      "help": "The transmitter's own fault flags: self-test, power, DC module, RF calibration, FPGA and Dante processor."
+    },
+    {
+      "id": "alertExternalPower",
+      "type": "checkbox",
+      "label": "External DC power lost",
+      "default": true,
+      "help": "A DC module is fitted but is not supplying power."
+    },
+    {
+      "id": "alertAudioOverload",
+      "type": "checkbox",
+      "label": "Audio input overload",
+      "default": true,
+      "help": "A channel's audio input is overloading."
+    },
+    {
+      "id": "alertDanteNameConflict",
+      "type": "checkbox",
+      "label": "Dante name conflict",
+      "default": true,
+      "help": "Another Dante device on the network has this unit's Dante name."
+    },
+    {
+      "id": "alertFrequencyNotCompatible",
+      "type": "checkbox",
+      "label": "Frequency not on the compatible list",
+      "default": true,
+      "help": "A channel's frequency is not on the frequency server's compatible list. Silent when there is no frequency server."
+    },
+    {
+      "id": "alertLimiter",
+      "type": "checkbox",
+      "label": "Audio limiter active",
+      "default": false,
+      "help": "A channel's input limiter is working."
+    },
+    {
+      "id": "alertRfMuted",
+      "type": "checkbox",
+      "label": "RF muted",
+      "default": false,
+      "help": "A channel, or the whole unit, has its RF output muted."
     },
     {
       "id": "simulate",

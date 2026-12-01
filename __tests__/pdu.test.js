@@ -12,6 +12,7 @@ import {
   buildWrapper,
   clientBlock,
   dmpPdu,
+  dmpPduInherited,
   dmpProps,
   encryptDmp,
   mgmtAck,
@@ -24,10 +25,13 @@ import {
   parseWrapper,
   pduDecode,
   pduEncode,
+  plainDmp,
   rootLeave,
   rootParse,
   sdtLeaving,
   sdtPdus,
+  splitEncryptedDmp,
+  splitPlainDmp,
   validDmpHead,
 } from '../driver/acn/pdu.js';
 import { authTag } from '../driver/acn/crypto.js';
@@ -149,4 +153,19 @@ test('validDmpHead accepts replies and failures, rejects junk', () => {
   assert.ok(!validDmpHead(dmpPdu(DMP.GET_REPLY, 1, Buffer.from([1])), 4));
   const r = pduDecode(pduEncode(3, null, Buffer.from([1, 2]), 1), 0);
   assert.deepEqual(r, { flags: 7, dataStart: 2, end: 5 });
+});
+
+test('a pushed meter block from a real ADTQ: sent in the clear, the right reading inheriting vector and header', () => {
+  // unit to the vendor software, channel 1's 0x01d3/0x01d4 pair (a capture, 2026-08)
+  const payload = Buffer.from('01000016700c0402020001d3ffffff96100a020001d4ffffff973114add8', 'hex');
+  const plain = splitPlainDmp(payload);
+  assert.equal(plain.pdus.length, 22);
+  assert.equal(plain.tag.toString('hex'), '3114add8');
+  assert.deepEqual(dmpProps(plain.pdus).map((p) => [p.vector, p.addr.toString(16), p.value.readInt32BE(0)]), [[DMP.EVENT, '20001d3', -106], [DMP.EVENT, '20001d4', -105]]);
+  assert.equal(splitEncryptedDmp(payload), null, 'not taken for an encrypted block');
+  // the same shape built here round-trips, and a decoder refuses it under the wrong key
+  const key = Buffer.alloc(16, 9);
+  const built = plainDmp(key, Buffer.concat([dmpPdu(DMP.EVENT, 0x02000118, Buffer.from([0xff, 0xff, 0xff, 0xee])), dmpPduInherited(0x0200011a, Buffer.from([0xff, 0xff, 0xff, 0xeb]))]));
+  assert.deepEqual(dmpProps(new DmpDecoder(key).decode(built)).map((p) => [p.addr, p.value.readInt32BE(0)]), [[0x02000118, -18], [0x0200011a, -21]]);
+  assert.equal(new DmpDecoder(Buffer.alloc(16, 8)).decode(built), null);
 });

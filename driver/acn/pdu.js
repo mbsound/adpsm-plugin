@@ -10,7 +10,7 @@
 //   client block [flags|len] [mid 2B] [protocol 4B] [assoc 2B] [payload]
 //   DMP PDU      [flags|len] [vector 1B] [addr header 0x02] [addr 4B BE] [value…]
 
-import { Keystream, aesCtrAt } from './crypto.js';
+import { Keystream, aesCtrAt, authTag } from './crypto.js';
 
 export const ROOT_PREAMBLE = Buffer.concat([
   Buffer.from([0x00, 0x10, 0x00, 0x00]),
@@ -336,17 +336,32 @@ export function dmpPdu(vector, addr, value = Buffer.alloc(0)) {
 export function dmpProps(dec) {
   const out = [];
   let i = 0;
+  // A PDU may leave out its vector or its address header and take the previous PDU's (the
+  // flags say which are present). The unit packs its pushed meters that way: the left reading
+  // in full, the right one as address and value only.
+  let vector = null;
+  let header = null;
   while (i < dec.length) {
     const r = pduDecode(dec, i);
     if (!r) break;
-    const { dataStart, end } = r;
+    const { flags, end } = r;
+    let at = r.dataStart;
     i = end;
-    if (end - dataStart < 6) continue;
-    if (dec[dataStart + 1] !== DMP_ADDR_HDR) continue;
+    if (flags & 0x4) {
+      if (at >= end) continue;
+      vector = dec[at];
+      at += 1;
+    }
+    if (flags & 0x2) {
+      if (at >= end) continue;
+      header = dec[at];
+      at += 1;
+    }
+    if (vector === null || header !== DMP_ADDR_HDR || !(flags & 0x1) || end - at < 4) continue;
     out.push({
-      vector: dec[dataStart],
-      addr: dec.readUInt32BE(dataStart + 2),
-      value: Buffer.from(dec.subarray(dataStart + 6, end)),
+      vector,
+      addr: dec.readUInt32BE(at),
+      value: Buffer.from(dec.subarray(at + 4, end)),
     });
   }
   return out;
@@ -405,9 +420,35 @@ export function encryptDmp(key, nonce8, pos, pdu) {
   return cb;
 }
 
+/**
+ * The PDUs of a DMP payload the unit sent in the clear, or null when it is not one. Second
+ * byte 0 (an encrypted block has 1), a 2-byte length of the PDUs, the PDUs, then the 4-byte
+ * tag. The unit's pushed meter readings arrive like this, in unreliable wrappers (a capture of
+ * the vendor software with an ADTQ: `01 00 0016 700c0402 020001d3 ffffff96 100a 020001d4
+ * ffffff97` and a tag, four times every ~150 ms).
+ */
+export function splitPlainDmp(payload) {
+  if (payload.length < 6 || payload[0] !== 0x01 || payload[1] !== 0x00) return null;
+  const len = payload.readUInt16BE(2);
+  if (len < 2 || 4 + len > payload.length) return null;
+  return { pdus: Buffer.from(payload.subarray(4, 4 + len)), signed: payload.subarray(0, 4 + len), tag: payload.subarray(4 + len, 8 + len) };
+}
+
+/** A clear DMP payload carrying `pdus`, signed with the session key: what `splitPlainDmp` reads. */
+export function plainDmp(key, pdus) {
+  const head = Buffer.concat([Buffer.from([0x01, 0x00]), u16(pdus.length), pdus]);
+  return Buffer.concat([head, authTag(key, head)]);
+}
+
+/** A PDU that carries only an address and a value, taking the vector and header of the one before it. */
+export function dmpPduInherited(addr, value) {
+  const total = 2 + 4 + value.length;
+  return Buffer.concat([Buffer.from([0x10 | (total >> 8), total & 0xff]), u32(addr), Buffer.from(value)]);
+}
+
 /** `{ nonce, ct }` of an encrypted DMP payload, or null. */
 export function splitEncryptedDmp(payload) {
-  if (payload.length < 20 || payload[0] !== 0x01) return null;
+  if (payload.length < 20 || payload[0] !== 0x01 || payload[1] === 0x00) return null;
   const len = payload.readUInt16BE(2);
   const nonce = Buffer.from(payload.subarray(4, 12));
   const ct = Buffer.from(payload.subarray(20, 4 + len));
@@ -439,6 +480,10 @@ export class DmpDecoder {
 
   /** The decrypted block, or null when no position in the window decodes it. */
   decode(payload) {
+    // sent in the clear (the unit's pushed meters): nothing to decrypt, no stream position
+    // but signed with the session key like every other block, and refused when the tag is wrong
+    const plain = splitPlainDmp(payload);
+    if (plain) return plain.tag.length === 4 && authTag(this.key, plain.signed).equals(plain.tag) ? plain.pdus : null;
     const split = splitEncryptedDmp(payload);
     if (!split) return null;
     const { nonce, ct } = split;

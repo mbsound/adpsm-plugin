@@ -28,6 +28,8 @@ import {
   buildJoinAccept,
   buildWrapper,
   clientBlock,
+  dmpPduInherited,
+  plainDmp,
   dmpPdu,
   dmpProps,
   encryptDmp,
@@ -42,6 +44,7 @@ import {
   sdtPdus,
 } from '../acn/pdu.js';
 import { buildDeviceAdvert, isSrvRqst, SHURE_CID_TAIL } from '../acn/slp.js';
+import { ADDR as ALERT_ADDR, FAULTS, LINK_SLOTS, OBJ as ALERT_OBJ, PACK } from '../adtq/alerts.js';
 import { NETWORK_PROPS, NETWORK_PROP_BY_ADDR, decodeNetwork, encodeNetwork, networkValueError } from '../adtq/network.js';
 import {
   isTunableKhz, mixesInPreset, mixesPerCarrier, CHANNEL_COUNT, DEV, DEVICE_NAME_MAX, GAIN_MAX_DB, GAIN_MIN_DB, OBJ, decodeModeList, encodeModeList, encodePowerTable, TONE_FREQ_MAX_HZ, TONE_FREQ_MIN_HZ, TONE_LEVELS_DB, TONE_OFF_DB, chanAddr, channelsFor, decodeString, encodeString, splitAddr } from '../adtq/properties.js';
@@ -86,6 +89,10 @@ export function defaultProperties(channels = CHANNEL_COUNT, model = 'ADTQ') {
   props.set(DEV.NAME, encodeString(model));
   props.set(DEV.POWER_LOCK, u8(0));
   props.set(DEV.IDENTIFY, u8(0));
+  // nothing wrong: no fault flag set, no DC module fitted, RF not muted unit-wide
+  for (const f of FAULTS) props.set(f.addr, u8(0));
+  props.set(ALERT_ADDR.EXT_DC_STATUS, u8(0));
+  props.set(ALERT_ADDR.DEVICE_RF_MUTE, u8(0));
   props.set(DEV.FAN_ALWAYS_ON, u8(0));
   props.set(DEV.UPTIME, encodeString('0:07:08'));
   props.set(DEV.BAND, encodeString('G57'));
@@ -107,6 +114,14 @@ export function defaultProperties(channels = CHANNEL_COUNT, model = 'ADTQ') {
   const afR = [-21, -118, -255, -105];
   for (let ch = 1; ch <= channels; ch += 1) {
     set(ch, OBJ.IDENTIFY, u8(0));
+    // no overload, limiter idle, no frequency server, and eight empty link slots
+    for (const o of [ALERT_OBJ.OVERLOAD_L, ALERT_OBJ.OVERLOAD_R, ALERT_OBJ.LIMITER, ALERT_OBJ.LINK_COUNT]) set(ch, o, u8(0));
+    set(ch, ALERT_OBJ.FREQ_COMPAT, u8(2));
+    for (let s = 0; s < LINK_SLOTS; s += 1) {
+      set(ch, ALERT_OBJ.LINK_CID + s, Buffer.alloc(16));
+      set(ch, ALERT_OBJ.LINK_STATUS + s, u8(0));
+      set(ch, ALERT_OBJ.LINK_NAME + s, encodeString(''));
+    }
     set(ch, OBJ.AF_LEVEL_L, i32(afL[ch - 1]));
     set(ch, OBJ.AF_LEVEL_R, i32(afR[ch - 1]));
     set(ch, OBJ.AF_DOTS_L, u8(dotsFromDb(afL[ch - 1])));
@@ -134,7 +149,8 @@ export function defaultProperties(channels = CHANNEL_COUNT, model = 'ADTQ') {
 }
 
 // the band this fake accepts frequencies in (a G57 unit)
-const METER_OBJS = new Set([OBJ.AF_LEVEL_L, OBJ.AF_LEVEL_R, OBJ.AF_DOTS_L, OBJ.AF_DOTS_R]);
+const METER_PAIRS = [[OBJ.AF_LEVEL_L, OBJ.AF_LEVEL_R], [OBJ.AF_DOTS_L, OBJ.AF_DOTS_R]];
+const METER_OBJS = new Set(METER_PAIRS.flat());
 
 export const FAKE_BAND = 'G57';
 
@@ -191,6 +207,7 @@ export class FakeAdtq extends EventEmitter {
     this.meterEvents = true; // push subscribed meters every `meterThrottleMs`, as the unit does; false: reject the subscription
     this.meterThrottleMs = 100;
     this.meterTimer = null;
+    this.packs = new Map(); // pack ID (hex) -> the pack's own fake, see addPack
     this.counters = { joins: 0, gets: 0, sets: 0, events: 0 };
   }
 
@@ -216,14 +233,57 @@ export class FakeAdtq extends EventEmitter {
     return { slpPort: this.slpPort, controlPort: this.controlPort };
   }
 
+  /**
+   * Links a pack to a channel's slot: a second fake that answers as the pack (an "ADXR") with
+   * a battery, and the link slot on this unit filled in. Returns `{ cid, fake, setBattery,
+   * setOnline }`. How a real pack is reached is not yet seen on hardware; this is the
+   * description's picture of it.
+   */
+  async addPack({ channel = 1, slot = 0, name = 'Pack', bars = 4, percent = 80, minutes = 300, online = true } = {}) {
+    const cid = Buffer.concat([Buffer.from([0xff, 0x2c, randomBytes(1)[0], randomBytes(1)[0]]), this.cid.subarray(4)]);
+    const pack = new FakeAdtq({ cid, fctn: 'ADXR', uacn: 'ADXR A', host: this.host });
+    await pack.listen();
+    const setBattery = (b) => {
+      if (b.bars !== undefined) pack.setRaw(PACK.BATTERY_BARS, u8(b.bars ?? 255));
+      if (b.percent !== undefined) pack.setRaw(PACK.BATTERY_CHARGE, u8(b.percent ?? 255));
+      if (b.minutes !== undefined) pack.setRaw(PACK.BATTERY_MINUTES, Buffer.from([(b.minutes ?? 65535) >> 8, (b.minutes ?? 65535) & 0xff]));
+    };
+    pack.props.set(PACK.BATTERY_TYPE, u8(4));
+    setBattery({ bars, percent, minutes });
+    const id = cid.toString('hex');
+    this.packs.set(id, pack);
+    this.props.set(chanAddr(channel, ALERT_OBJ.LINK_CID + slot), cid);
+    this.props.set(chanAddr(channel, ALERT_OBJ.LINK_NAME + slot), encodeString(name));
+    const setOnline = (on) => this.setRaw(chanAddr(channel, ALERT_OBJ.LINK_STATUS + slot), u8(on ? 1 : 0));
+    this.props.set(chanAddr(channel, ALERT_OBJ.LINK_STATUS + slot), u8(online ? 1 : 0));
+    this.props.set(chanAddr(channel, ALERT_OBJ.LINK_COUNT), u8((this.props.get(chanAddr(channel, ALERT_OBJ.LINK_COUNT))?.[0] ?? 0) + 1));
+    return { cid: id, fake: pack, setBattery, setOnline };
+  }
+
+  /** Where a linked pack answers, as SLP would say: `{ ip, port, cid }`, or null. */
+  packEndpoint(cidHex) {
+    const pack = this.packs.get(String(cidHex).toLowerCase());
+    return pack ? { ip: pack.host, port: pack.controlPort, cid: pack.cid } : null;
+  }
+
   /** One meter pass: every subscribed meter address, to the session that subscribed. */
   pushMeters() {
     if (this.silent) return;
+    // As the unit sends them (a capture of the vendor software with an ADTQ): in the clear but
+    // signed, in an unreliable wrapper (nothing to acknowledge, a lost one is not resent), a
+    // left/right pair to a block, the right reading as address and value only.
     for (const s of this.sessions.values()) {
-      for (const addr of s.meterSubs ?? []) {
-        const value = this.get(addr);
-        // meter events are unreliable on the unit: nothing to acknowledge, a lost one is not resent
-        if (value) this.sendDmp(s, dmpPdu(DMP.EVENT, addr, value), { reliable: false });
+      const subs = s.meterSubs ?? new Set();
+      for (let ch = 1; ch <= this.channels; ch += 1) {
+        for (const [left, right] of METER_PAIRS) {
+          const pdus = [];
+          for (const obj of [left, right]) {
+            const addr = chanAddr(ch, obj);
+            const value = subs.has(addr) ? this.get(addr) : null;
+            if (value) pdus.push(pdus.length ? dmpPduInherited(addr, value) : dmpPdu(DMP.EVENT, addr, value));
+          }
+          if (pdus.length) this.sendUnreliable(s, [clientBlock(1, PROTO_DMP, s.peerChan, plainDmp(s.key, Buffer.concat(pdus)))]);
+        }
       }
     }
   }
@@ -231,6 +291,8 @@ export class FakeAdtq extends EventEmitter {
   async stop() {
     if (this.meterTimer) clearInterval(this.meterTimer);
     this.meterTimer = null;
+    for (const pack of this.packs.values()) await pack.stop();
+    this.packs.clear();
     for (const s of [this.slpSock, this.ctlSock]) {
       try {
         s?.close();

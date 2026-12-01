@@ -78,6 +78,7 @@ or listed under **Additional ADTQ addresses** in the plugin's settings. Tick
 | Control network | `x.shure-adtq.network.control` — mode, address, subnet, gateway, MAC and the static settings | `0x01010100`–`0x01010107`, from the device description; **not yet run on a unit** | yes (`ipMode`, `staticIpAddress`, `staticSubnetMask`, `staticGateway`) — a change can move the unit to another address and drop the session |
 | Dante ports | `x.shure-adtq.network.dantePrimary` / `.danteSecondary`, the same fields | `0x01400400`–`07`, `0x01400500`–`07` | yes (`dantePrimaryIpMode`, `dantePrimaryStaticIpAddress`, … and the `danteSecondary…` set) |
 | Dante settings | `x.shure-adtq.network.dante` — name, network mode, sample rate, encoding, receive latency, clock leader, flows, lock, domain | `0x01400112`, `0x01400303`, `0x01400340`, `0x01400341`, `0x01400304` and status addresses | yes (`danteDeviceName`, `danteNetworkMode`, `danteSampleRate`, `danteEncoding`, `danteLatency`) |
+| Alerts | the host's warnings | fault flags, overloads, link slots and each linked pack's battery; see *Alerts* in `docs/adtq-properties.md` | each kind has an on/off setting; pack batteries are **not yet run on a unit** |
 | RF power table | `x.shure-adtq.unit.rfPower` — "Low (10 mW), Normal (20 mW), High (100 mW)" | `0x01070088`, keyed by the transmission-mode code at `0x0107000b` that the preset selects | no |
 
 RF power is an extension key rather than SoundBase's `txPower` (milliwatts):

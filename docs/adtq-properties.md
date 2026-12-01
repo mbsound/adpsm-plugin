@@ -412,3 +412,40 @@ not known yet. The latency steps are Dante's usual ones; the description gives n
 
 **Not exposed:** the per-channel Dante routing (channel labels at `0x4001` and subscriptions at
 `0x4020`, 32 channels on an ADTQ), DNS servers, and the FTP, telnet and CLI service switches.
+
+## Alerts
+
+Raised as the host's warnings, rebuilt on every settings refresh and sent only when the set
+changes. Each kind has a checkbox in the plugin's settings (`alert…`); a kind that is off is
+not read from the unit at all. Ids are stable per condition and place.
+
+| Kind (setting) | Default | Source | Raised when | Id |
+|---|---|---|---|---|
+| Pack battery low (`alertPackBattery`, threshold `alertPackBatteryBars`) | on, at 1 bar | the pack's own `0x010f0003` bars (`0x010f000d` % is added to the message) | the pack reports its bars (not 255) and they are at or below the threshold, 0 to 4; marked critical at 0 | `pack-battery-<pack id>` |
+| Linked pack offline (`alertPackOffline`) | on | `0x0f30`+slot per channel | a linked pack reads offline | `pack-offline-<pack id>` |
+| Transmitter faults (`alertUnitFault`) | on | `0x01301001`, `02`, `08`, `13`, `14`, `15`, `1b`, `1c` | a flag is set | `fault-<name>` |
+| External DC power lost (`alertExternalPower`) | on | `0x010f0100` | `1`: a DC module is fitted and has no power | `external-power` |
+| Audio input overload (`alertAudioOverload`) | on | `0x01dc`, `0x01dd` per channel | either side set | `audio-overload-ch<n>` |
+| Dante name conflict (`alertDanteNameConflict`) | on | `0x01400120` | set | `dante-name-conflict` |
+| Frequency not on the compatible list (`alertFrequencyNotCompatible`) | on | `0x0805` per channel | `0`; `2` (no frequency server) is silent | `frequency-not-compatible-ch<n>` |
+| Audio limiter active (`alertLimiter`) | off | `0x01da` per channel | set | `limiter-ch<n>` |
+| RF muted (`alertRfMuted`) | off | `0x0107000d`, and each carrier's mute | set | `rf-muted-unit`, `rf-muted-ch<n>` |
+
+**Linked packs.** Each channel has eight link slots: the pack's 16-byte ID at `0x0f10`+slot
+(zeros when empty), its name at `0x1000`+slot, its status at `0x0f30`+slot. The IDs and names
+are confirmed (a capture of the vendor software with an ADTQ read IDs in channel 1's slots 0 and 1
+and channel 4's slot 0, with the names "Mr Stevens", "ADXR-A" and "Charlies IEM"). The status
+byte's meaning is the device description's. The occupied slots are rescanned once a minute.
+
+**Pack batteries: the vendor software's rule, not yet run on hardware.** The vendor software
+raises its low-battery alert for a pack from the pack's own battery bars: the bars are known
+and at or below a threshold the user sets (0 to 4, 1 unless changed). Minutes are not used for
+a pack; the pack's description marks them private. It treats the pack as a device with its own
+ID, found by ordinary discovery. The plugin does the same. The transmitter holds no battery
+reading: a pack is an ACN device of its own, reached over ShowLink through the transmitter. For each linked,
+online pack the plugin looks for the pack's ID in SLP, opens one session with it and reads its
+battery once a minute (changes the pack pushes arrive in between). No capture so far has a
+pack online, so how a proxied pack is advertised and whether it accepts a session like a
+transmitter does is inference. A pack that is not found or will not join is retried once a
+minute and has no reading; nothing else is affected. `npm run adtq -- packs <ip>` runs the
+whole route by hand and prints what SLP heard and why a battery was not read.

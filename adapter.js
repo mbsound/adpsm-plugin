@@ -25,7 +25,9 @@ import {
 } from './driver/adtq/properties.js';
 import * as P from './driver/adtq/properties.js';
 import * as N from './driver/adtq/network.js';
-import { SLP_PORT, SlpBrowser, describeUacn } from './driver/acn/slp.js';
+import { alertSettings, buildAlerts } from './driver/adtq/alerts.js';
+import { PackMonitor } from './driver/adtq/packs.js';
+import { SLP_PORT, SlpBrowser, describeUacn, slpDiscover } from './driver/acn/slp.js';
 import { FakeAdtq } from './driver/fake/fake-adtq.js';
 import { isIpv4, parseAddressList } from './driver/netutil.js';
 
@@ -111,6 +113,8 @@ async function ensureSimulator() {
     simulatorStarting = (async () => {
       const fake = new FakeAdtq({ uacn: 'ADTQ (simulated)' });
       await fake.listen();
+      // one linked pack, so the pack alerts can be tried with no hardware
+      await fake.addPack({ channel: 1, slot: 0, name: 'Sim pack', bars: 4, percent: 80, minutes: 300 });
       log('info', `simulated ADTQ listening on 127.0.0.1 (SLP ${fake.slpPort}, control ${fake.controlPort})`);
       simulator = fake;
       return fake;
@@ -334,6 +338,11 @@ class AdtqMonitoringAdapter {
     this.meterLatest = {};
     this.metersArePushed = null;
     this.refreshCount = 0;
+    // which kinds of alert are wanted, what they were last built from, and the linked packs
+    this.alerts = alertSettings(pluginConfig);
+    this.alertSources = null;
+    this.packMonitor = null;
+    this.lastWarnings = '';
     this.lastMeterPollAt = 0;
     this.closed = false;
     this.lastRefreshAt = 0;
@@ -409,6 +418,9 @@ class AdtqMonitoringAdapter {
     this.meterTimer = null;
     const unit = this.unit;
     this.unit = null;
+    const packs = this.packMonitor;
+    this.packMonitor = null;
+    if (packs) await packs.close();
     if (unit) await unit.close();
   }
 
@@ -419,6 +431,37 @@ class AdtqMonitoringAdapter {
   }
 
   // -- state --------------------------------------------------------------------------------
+
+  /**
+   * Reads what the enabled alerts are built from, and keeps the pack monitor told which packs
+   * are linked and online. The pack monitor works in the background: a pack over ShowLink can
+   * take seconds to join, and the settings refresh does not wait for it.
+   */
+  async refreshAlerts() {
+    if (!Object.values(this.alerts).some(Boolean)) return;
+    const { sources } = await this.unit.readAlertSources(this.alerts, { scanLinks: this.refreshCount % NETWORK_REFRESH_EVERY === 1 });
+    if (this.closed) return;
+    this.alertSources = sources;
+    if (!this.alerts.packBattery) return;
+    const online = [];
+    for (const ch of Object.values(sources.channels)) for (const link of ch.links) if (link.online === true) online.push({ cid: link.cid, name: link.name });
+    if (!online.length && !this.packMonitor) return;
+    this.packMonitor ??= new PackMonitor({
+      find: (cid) => this.findPack(cid),
+      session: this.simulated ? { ...SIMULATED_SESSION, slpPort: this.slpPort, multicast: false, unicastSlp: true } : { slpPort: this.slpPort },
+      log: (level, message) => this.log(level, message),
+    });
+    this.packMonitor.sync(online).catch(() => {});
+  }
+
+  /** Where a linked pack answers: the standing browse if it has heard it, else one SLP round. */
+  async findPack(cidHex) {
+    if (this.simulated) return getSimulator()?.packEndpoint?.(cidHex) ?? null;
+    const known = browser?.running ? browser.lookupCid(cidHex) : null;
+    if (known) return known;
+    const found = await slpDiscover({ multicast: env('SB_ADTQ_NO_MULTICAST') !== '1', port: this.slpPort, timeoutMs: 1500, log: () => {} });
+    return found.find((r) => r.cid?.toString('hex') === cidHex) ?? null;
+  }
 
   /** Re-reads every channel and the device; reports what changed. */
   async refresh({ initial = false } = {}) {
@@ -442,6 +485,8 @@ class AdtqMonitoringAdapter {
           return;
         }
       }
+      await this.refreshAlerts().catch((err) => this.log('debug', `alerts: ${err?.message || err}`));
+      if (this.closed) return;
       this.lastRefreshAt = Date.now();
       for (const [n, props] of Object.entries(all.channels)) this.mergeChannel(Number(n), props);
       for (const [k, v] of Object.entries(all.device)) if (v !== null) this.state.device[k] = v;
@@ -465,7 +510,19 @@ class AdtqMonitoringAdapter {
             `The unit's preset carries ${carried} mixes; only mixes 1-${this.channels} (the first carrier) are shown and controllable here.`,
         });
       }
-      this.onWarnings?.(warnings);
+      warnings.push(...buildAlerts({
+        sources: this.alertSources,
+        state: this.state,
+        batteries: this.packMonitor?.batteries(),
+        settings: this.alerts,
+        unit: this.state.device.name ? `"${this.state.device.name}"` : `The ${this.identity?.model ?? 'transmitter'}`,
+      }));
+      // the complete current set, and only when it changes
+      const key = JSON.stringify(warnings);
+      if (key !== this.lastWarnings) {
+        this.lastWarnings = key;
+        this.onWarnings?.(warnings);
+      }
       if (initial) this.log('info', `${this.identity.name ?? this.host}: ${all.asked - all.unanswered}/${all.asked} properties read`);
     })().finally(() => {
       this.polling = null;

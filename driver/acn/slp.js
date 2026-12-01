@@ -356,6 +356,7 @@ export class SlpBrowser extends EventEmitter {
     this.log = log;
     this.filter = filter ?? (() => true);
     this.table = new Map();
+    this.others = new Map(); // cid hex -> the last advert of a device the filter leaves out
     this.timer = null;
     this.ticking = false;
     this.running = false;
@@ -421,7 +422,13 @@ export class SlpBrowser extends EventEmitter {
 
   onMessage(msg, rinfo) {
     const reply = parseSlpReply(msg);
-    if (!reply || !this.filter(reply)) return;
+    if (!reply) return;
+    if (!this.filter(reply)) {
+      // not one of ours to list, but worth knowing where it answers: a pack linked to a
+      // transmitter is looked up here by its ID
+      if (reply.cid) this.others.set(reply.cid.toString('hex'), { ...reply, from: rinfo.address, lastSeen: Date.now() });
+      return;
+    }
     const now = Date.now();
     const key = reply.cidText ?? `${reply.ip}:${reply.port}`;
     const known = this.table.get(key);
@@ -430,12 +437,23 @@ export class SlpBrowser extends EventEmitter {
   }
 
   prune(now = Date.now()) {
+    for (const [key, entry] of this.others) if (now - entry.lastSeen > this.expireMs * 4) this.others.delete(key);
     for (const [key, entry] of this.table) {
       if (now - entry.lastSeen > this.expireMs) {
         this.table.delete(key);
         this.emit('lost', entry);
       }
     }
+  }
+
+  /** Any device, listed or not, with this ID (32 hex digits) heard within `maxAgeMs`; null otherwise. */
+  lookupCid(cidHex, maxAgeMs = this.expireMs) {
+    const now = Date.now();
+    const id = String(cidHex).toLowerCase();
+    const other = this.others.get(id);
+    if (other && now - other.lastSeen <= maxAgeMs) return other;
+    for (const entry of this.table.values()) if (entry.cid?.toString('hex') === id && now - entry.lastSeen <= maxAgeMs) return entry;
+    return null;
   }
 
   /** Everyone heard from within the expiry window. */
